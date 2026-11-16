@@ -3,6 +3,7 @@
 import { $, describeError, download, el, link, pkey, slug, toCsv } from "./common.js";
 import { studioKeywords } from "./keywords.js";
 import { projectHints } from "./auth.js";
+import { blogBox, initBlogs, setupBlogs } from "./blogs.js";
 
 const SOCIAL_KEY = "seo-connect:social-insights";
 const PREFS_KEY = "seo-connect:campaign";
@@ -35,6 +36,7 @@ export function initCampaign() {
   $("cp-cancel").addEventListener("click", () => st.ctrl?.abort());
   $("cp-csv").addEventListener("click", exportCsv);
   $("cp-md").addEventListener("click", exportMarkdown);
+  initBlogs();
   void loadGeo();
 }
 
@@ -133,7 +135,7 @@ export function saveSocialInsights(payload) {
   try { localStorage.setItem(pkey(SOCIAL_KEY), JSON.stringify(saved)); } catch { /* storage unavailable */ }
 }
 
-function socialInsights() {
+export function socialInsights() {
   try {
     const s = JSON.parse(localStorage.getItem(pkey(SOCIAL_KEY)) || "null");
     return s?.query && (s.open_queries?.length || s.pain_points?.length || s.trending_topics?.length) ? s : null;
@@ -291,7 +293,8 @@ function renderCampaign(r) {
           ["Posting", s.posting_guidance], ["Measure", s.measurement.join(" · ")]]
         .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
 
-  $("cp-items").replaceChildren(...p.items.map((it, i) => slotCard(it, i)));
+  $("cp-items").replaceChildren(...p.items.map((it, i) => slotCard(it, i, r.channel === "blog")));
+  setupBlogs(r, { auto: true }); // blog plans: every slot is written in full straight away
   $("cp-ads").hidden = !p.ad_groups.length;
   if (p.ad_groups.length) {
     $("cp-ads-body").replaceChildren(...p.ad_groups.map((g) => el("div", { class: "brief-card" },
@@ -331,7 +334,7 @@ function builtFromLine(b) {
   return el("p", { class: "muted small" }, el("strong", {}, "Built from: "), text || "no keyword, trend or social data (greeting or unsupported slot)");
 }
 
-function slotCard(it, i) {
+function slotCard(it, i, isBlog = false) {
   const d = it.deliverable;
   const list = (title, items) => items?.length ? [el("h5", {}, title), el("ul", {}, ...items.map((x) => el("li", {}, x)))] : [];
   return el("details", { class: "slot", open: i < 2 },
@@ -355,7 +358,8 @@ function slotCard(it, i) {
           el("h5", {}, "Allowed CTA"), el("p", {}, d.allowed_cta))),
       el("div", { class: "two-col" },
         el("div", {}, ...list("Evidence from research", d.evidence)),
-        el("div", {}, ...list("KPIs", d.kpis)))));
+        el("div", {}, ...list("KPIs", d.kpis))),
+      isBlog ? blogBox(i) : ""));
 }
 
 // ---------------------------------------------------------------- export

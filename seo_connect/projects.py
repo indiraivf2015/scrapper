@@ -24,8 +24,8 @@ DEFAULT_PROJECT = "indira-ivf"
 PROFILES = {
     DEFAULT_PROJECT: {"specialty": "IVF and fertility care", "specialist": "fertility specialist",
                       "sample_keywords": ["ivf", "iui", "pcos"]},
-    "abha-surgy": {"specialty": "Piles, fissure, fistula, hernia and laparoscopic surgery", "specialist": "surgeon",
-                   "sample_keywords": ["piles", "fissure", "hernia"]},
+    "abha-surgy": {"specialty": "IVF and fertility care", "specialist": "fertility specialist",
+                   "sample_keywords": ["ivf", "iui", "pcos"]},  # Abha's main business is IVF
 }
 SEED = [
     {"id": DEFAULT_PROJECT, "name": "Indira IVF", "brand_name": "Indira IVF", "website": "https://www.indiraivf.com",

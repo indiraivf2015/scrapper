@@ -190,3 +190,19 @@ def test_regional_calendar_adds_state_events_languages_and_nmc_reframes():
 
     us = build_calendar("2026-12", "ivf", google, None, cadence, None, country="us")
     assert not any(i["kind"] == "event" for i in us["items"]) and us["languages"] == []
+
+
+def test_platform_words_are_not_part_of_titles():
+    from seo_connect.planner import clean_keyword, suggest_title
+    assert clean_keyword("how expensive is ivf reddit") == "how expensive is ivf"
+    assert clean_keyword("ivf quora cost in delhi") == "ivf cost in delhi"
+    assert clean_keyword("reddit") == "reddit"  # nothing left: keep it as it was
+    assert "Reddit" not in suggest_title("blog", "Blog post", clean_keyword("how expensive is ivf reddit"))
+
+
+def test_foreign_searches_are_dropped_from_india_plans():
+    from seo_connect.planner import is_foreign
+    for k in ("ivf cost near memphis tn", "where is ivf cost in usa", "ivf cost canada vs us", "ivf cost uk nhs"):
+        assert is_foreign(k), k
+    for k in ("ivf cost in kolkata", "is ivf cost covered by insurance", "can you help us with ivf", "iui vs ivf cost"):
+        assert not is_foreign(k), k

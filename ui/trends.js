@@ -20,11 +20,30 @@ export function showTrends({ keywords = [], state = "" } = {}) {
   if (state) $("tr-state").value = state;
 }
 
+// Place: All India, a state, or a city. Google Trends filters India by state at most, so a city
+// (value "city|<state>|<city>") runs for its state broken down by city, with the city picked out.
 async function loadStates() {
   try {
-    const geo = await (await fetch("/static/geo.json")).json();
-    $("tr-state").append(...Object.keys(geo.states).map((s) => el("option", { value: s }, s)));
+    const [geo, regions] = await Promise.all([
+      fetch("/static/geo.json").then((r) => r.json()),
+      fetch("/static/regions.json").then((r) => r.json()).catch(() => ({ cities: {} })),
+    ]);
+    const states = Object.keys(geo.states);
+    const cities = Object.entries(regions.cities || {}).flatMap(([state, list]) => list.map((c) => [c, state]))
+      .filter(([, state]) => states.includes(state))
+      .sort((a, b) => a[0].localeCompare(b[0]));
+    $("tr-state").append(
+      ...states.map((s) => el("option", { value: s }, s)),
+      el("option", { value: "", disabled: true }, "── Cities ──"),
+      ...cities.map(([c, s]) => el("option", { value: `city|${s}|${c}` }, `${c}, ${s}`)));
   } catch { /* India-wide still works */ }
+}
+
+function place() {
+  const v = $("tr-state").value;
+  if (!v.startsWith("city|")) return { state: v || null, city: null };
+  const [, state, city] = v.split("|");
+  return { state, city };
 }
 
 async function run() {
@@ -38,7 +57,7 @@ async function run() {
   try {
     const res = await fetch("/api/trends", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ keywords, state: $("tr-state").value || null, timeframe: $("tr-time").value }),
+      body: JSON.stringify({ keywords, ...place(), timeframe: $("tr-time").value }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(describeError(body.detail) || `Server error ${res.status}`);
@@ -61,7 +80,7 @@ function note(text) {
 function render() {
   const d = st.data;
   $("tr-report").hidden = false;
-  const where = d.state || "India";
+  const where = d.city ? `${d.city}, ${d.state}` : d.state || "India";
   $("tr-title").textContent = `${d.keywords.join(" vs ")} · ${where}`;
   const fetched = d.fetched_at ? new Date(d.fetched_at * 1000).toLocaleString() : "";
   $("tr-sub").textContent = `${d.note}${d.cached ? ` Cached result from ${fetched} (refreshes after 12 hours).` : ""}`;
@@ -78,10 +97,15 @@ function render() {
       el("div", {}, el("h4", {}, "Rising"), list(r.rising, "Nothing rising sharply.")),
       el("div", {}, el("h4", {}, "Top"), list(r.top, "No data."))))));
 
-  $("tr-regions").replaceChildren(d.by_region.length
-    ? el("ol", { class: "region-list" }, ...d.by_region.map((r) => el("li", {}, el("span", {}, r.region),
-        el("span", { class: "muted" }, r.values.join(" / ")))))
-    : el("p", { class: "none" }, "Not enough data by region."));
+  $("tr-regions-title").textContent = d.city ? `${d.city} and other cities in ${d.state}` : d.state ? `Interest by city in ${d.state}` : "Interest by state";
+  const cityNote = !d.city ? null : d.city_rank
+    ? el("p", { class: "city-callout" }, el("b", {}, d.city), ` ranks #${d.city_rank} of ${d.by_region.length} cities in ${d.state} · interest `,
+        el("b", {}, d.city_values.join(" / ")), d.keywords.length > 1 ? ` (${d.keywords.join(" / ")})` : "")
+    : el("p", { class: "city-callout muted" }, `Google Trends doesn't list ${d.city} separately for these keywords (too few searches). The chart above is for all of ${d.state}.`);
+  $("tr-regions").replaceChildren(...[cityNote, d.by_region.length
+    ? el("ol", { class: "region-list" }, ...d.by_region.map((r, i) => el("li", { class: d.city_rank === i + 1 ? "is-picked" : "" },
+        el("span", {}, r.region), el("span", { class: "muted" }, r.values.join(" / ")))))
+    : el("p", { class: "none" }, "Not enough data by region.")].filter(Boolean));
 }
 
 function list(items, empty) {

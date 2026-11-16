@@ -28,6 +28,7 @@ PAGES: list[tuple[str, str, str, int, tuple[str, ...]]] = [
     ("CAMPAIGNS_PLANNER", "Campaign planner", "map-pin", 20, ("VIEW", "RUN")),
     ("CAMPAIGNS_CALENDAR", "Keyword calendar", "calendar", 21, ("VIEW", "RUN")),
     ("CAMPAIGNS_REPLIES", "Reply queue", "message-square", 22, ("VIEW", "CREATE", "UPDATE", "APPROVE", "POST", "DELETE")),
+    ("CAMPAIGNS_BLOGS", "Blog planner", "file-text", 23, ("VIEW", "RUN", "DELETE")),
     ("OPTIMIZATION_AUDIT", "Site audit", "shield-check", 30, ("VIEW", "RUN", "DELETE")),
     ("OPTIMIZATION_SCHEMA", "Schema & llms.txt", "code", 31, ("VIEW",)),
     ("USERS_USERS", "User Management", "users", 40, ("VIEW", "CREATE", "UPDATE", "DELETE")),
@@ -37,7 +38,7 @@ PAGES: list[tuple[str, str, str, int, tuple[str, ...]]] = [
 MODULES = {"RESEARCH": "Research", "CAMPAIGNS": "Campaigns", "OPTIMIZATION": "Optimization", "USERS": "User Management"}
 ALL_TAGS: tuple[str, ...] = tuple(f"{code}_{a}" for code, _, _, _, actions in PAGES for a in actions)
 TOOL_PAGES = ("RESEARCH_KEYWORDS", "RESEARCH_SOCIAL", "RESEARCH_TRENDS", "CAMPAIGNS_PLANNER", "CAMPAIGNS_CALENDAR",
-              "CAMPAIGNS_REPLIES", "OPTIMIZATION_AUDIT", "OPTIMIZATION_SCHEMA")
+              "CAMPAIGNS_REPLIES", "CAMPAIGNS_BLOGS", "OPTIMIZATION_AUDIT", "OPTIMIZATION_SCHEMA")
 ROLE_TYPES = ("SUPER_ADMIN", "ADMIN", "MARKETER", "REVIEWER", "VIEWER")
 SUPER_ADMIN_TYPE = "SUPER_ADMIN"
 
@@ -167,6 +168,7 @@ class RbacStore:
                     self.actions[aid] = by_code[code] = {"id": aid, "action_code": code, "name": name}
             pages_by_code = {p["page_code"]: p for p in self.pages.values()}
             tags = {pa["tag"] for pa in self.page_actions.values()}
+            fresh_tags: set[str] = set()  # pages added in an update: granted to the built-in roles below
             for code, name, icon, seq, actions in PAGES:
                 page = pages_by_code.get(code)
                 if not page:
@@ -179,9 +181,14 @@ class RbacStore:
                         paid = self._insert("page_actions", row)
                         self.page_actions[paid] = {"id": paid, **row}
                         tags.add(tag)
+                        fresh_tags.add(tag)
             names = {r["name"].lower() for r in self.roles.values()}
             for name, rtype, description, perms in BUILT_IN:
                 if name.lower() in names:
+                    role = next(r for r in self.roles.values() if r["name"].lower() == name.lower())
+                    grant = {self._tag_id(t) for t in perms if t in fresh_tags}
+                    if grant and role.get("created_by") == "system":  # existing built-in role gets the new page
+                        self._write_permissions(role["id"], self.role_permissions.get(role["id"], set()) | grant, "system")
                     continue
                 rid = self._insert("roles", {"name": name, "description": description, "type": rtype, "status": True,
                                              "created_by": "system"})
@@ -392,6 +399,13 @@ ROUTES: list[tuple[str, str, str]] = [
     ("POST", r"/api/trends", "RESEARCH_TRENDS_RUN"),
     ("POST", r"/api/regional", "CAMPAIGNS_PLANNER_RUN"),
     ("POST", r"/api/campaign", "CAMPAIGNS_PLANNER_RUN"),
+    ("POST", r"/api/campaign/blog", "CAMPAIGNS_PLANNER_RUN"),
+    ("GET", r"/api/blog-plans", "CAMPAIGNS_BLOGS_VIEW"),
+    ("GET", r"/api/blog-plans/[^/]+", "CAMPAIGNS_BLOGS_VIEW"),
+    ("POST", r"/api/blog-plans", "CAMPAIGNS_BLOGS_RUN"),
+    ("GET", r"/api/blog-plans/[^/]+/skill", "CAMPAIGNS_BLOGS_VIEW"),
+    ("DELETE", r"/api/blog-plans/[^/]+/items/[^/]+", "CAMPAIGNS_BLOGS_DELETE"),
+    ("DELETE", r"/api/blog-plans/[^/]+", "CAMPAIGNS_BLOGS_DELETE"),
     ("POST", r"/api/search", "RESEARCH_SOCIAL_RUN"),
     ("GET", r"/api/manual-answers", "RESEARCH_SOCIAL_VIEW"),
     ("PUT", r"/api/manual-answers", "RESEARCH_SOCIAL_RUN"),

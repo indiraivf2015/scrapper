@@ -57,6 +57,17 @@ _ACRONYMS = {"ivf", "iui", "icsi", "pcos", "pcod", "amh", "hsg", "fet", "imsi", 
 _WORD = re.compile(r"[a-z0-9]+")
 
 
+# Words people add to find a site or file, not a topic ("how expensive is ivf reddit"): not part of a title.
+_PLATFORM_WORDS = re.compile(r"\b(reddit|quora|youtube|wikipedia|wiki|pdf|ppt|pptx|slideshare|pinterest|instagram|"
+                             r"facebook|tiktok|twitter|scribd|brainly|chegg|ncert|mcq|mcqs|quizlet)\b", re.I)
+
+
+def clean_keyword(keyword: str) -> str:
+    """The topic without platform / file-type words; the original stays as the search term."""
+    cleaned = " ".join(_PLATFORM_WORDS.sub(" ", keyword).split())
+    return cleaned if len(cleaned) >= 3 else keyword
+
+
 def smart_title(text: str) -> str:
     def fix(word: str) -> str:
         bare = word.strip("?,.!")
@@ -186,6 +197,28 @@ def is_other_city(keyword: str, region: str | None) -> bool:
     return any(w in _INDIAN_CITIES and w not in own for w in _WORD.findall(keyword))
 
 
+# Another country's search ("ivf cost near memphis tn", "ivf cost canada vs us") is useless for an India plan.
+_FOREIGN = re.compile(
+    r"\b(usa|u\.s\.a?|america|american|united states|uk|united kingdom|england|britain|canada|canadian|australia|"
+    r"new zealand|dubai|uae|abu dhabi|qatar|saudi|oman|kuwait|singapore|malaysia|thailand|philippines|mexico|"
+    r"germany|spain|greece|cyprus|turkey|ukraine|russia|georgia|israel|south africa|nigeria|kenya|pakistan|"
+    r"bangladesh|sri lanka|new york|nyc|california|texas|florida|chicago|los angeles|houston|boston|seattle|"
+    r"atlanta|memphis|london|toronto|vancouver|sydney|melbourne|tn|tx|ny|nj|fl|ohio|michigan|arizona|nhs|medicare|"
+    r"san francisco|san diego|san jose|san antonio|indianapolis|philadelphia|phoenix|dallas|austin|denver|"
+    r"las vegas|portland|miami|orlando|tampa|charlotte|nashville|detroit|minneapolis|st louis|kansas city|"
+    r"baltimore|pittsburgh|cleveland|columbus|cincinnati|milwaukee|sacramento|salt lake|raleigh|richmond|"
+    r"oklahoma|louisville|new orleans|albuquerque|tucson|honolulu|hawaii|alaska|utah|colorado|oregon|nevada|"
+    r"virginia|maryland|georgia|carolina|tennessee|kentucky|alabama|louisiana|wisconsin|minnesota|iowa|"
+    r"missouri|indiana|illinois|pennsylvania|massachusetts|connecticut|new jersey|washington dc|"
+    r"manchester|birmingham uk|glasgow|edinburgh|dublin|ireland|calgary|ottawa|montreal|edmonton|ontario|"
+    r"brisbane|perth|adelaide|auckland|"
+    r"medicaid|obamacare|tricare|kaiser|aetna|cigna|blue cross)\b|\b(?:in|vs|near) us\b", re.I)
+
+
+def is_foreign(keyword: str) -> bool:
+    return bool(_FOREIGN.search(keyword))
+
+
 def _topic_map(clusters: list[dict[str, Any]]) -> dict[str, str]:
     return {kw: c["topic"] for c in clusters for kw in c["keywords"]}
 
@@ -239,11 +272,21 @@ def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[
     if youtube:
         known = {i["keyword"] for i in ideas}
         ideas += [{**k, "source": "youtube"} for k in youtube.get("keywords", []) if k["keyword"] not in known]
-    ideas = [i for i in ideas if not is_other_city(i["keyword"], region)]
+    ideas = [i for i in ideas if not is_other_city(i["keyword"], region)
+             and not (country.lower() == "in" and is_foreign(i["keyword"]))]
     for idea in ideas:
         idea["topic"] = topics.get(idea["keyword"], "video ideas" if idea["source"] == "youtube" else "other")
         idea["popularity"] = popularity(idea["position"])
         idea["local"] = bool(local & set(_WORD.findall(idea["keyword"]))) or idea.get("group") == "local"
+    # "how expensive is ivf reddit" -> "how expensive is ivf"; keep the best-ranked copy of each topic
+    best: dict[str, dict[str, Any]] = {}
+    for idea in ideas:
+        topic = clean_keyword(idea["keyword"])
+        if topic != idea["keyword"]:
+            idea = {**idea, "search_term": idea["keyword"], "keyword": topic}
+        if topic not in best or idea["popularity"] > best[topic]["popularity"]:
+            best[topic] = idea
+    ideas = list(best.values())
 
     used: set[str] = set()
     items: list[dict[str, Any]] = []

@@ -13,10 +13,12 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import asyncio
+import contextlib
 import logging
 import os
 import json
 import re
+import time
 import uuid
 import webbrowser
 from pathlib import Path
@@ -29,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from typing import Literal
+from typing import Any, Literal
 
 from seo_connect import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_system_certificates
 from seo_connect.http import FetchError
@@ -37,7 +39,7 @@ from seo_connect.export import keywords_to_answersocrates_xlsx, plan_to_xlsx
 from seo_connect.keywords import KeywordEngine, KeywordRequest
 from seo_connect.planner import CHANNELS, DEFAULT_CADENCE, build_calendar
 from seo_connect.aiquestions import ai_assistant_questions
-from seo_connect.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_trends
+from seo_connect.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_trends, compact_social, compact_trends
 from seo_connect.geo import TerritoryError, territory_from
 from seo_connect.regional import resolve_place
 from seo_connect.regional_research import regional_brief
@@ -45,6 +47,10 @@ from seo_connect.trends import TrendsError, google_trends
 from seo_connect.siteaudit import AuditError, audit_site
 from seo_connect import db as database, regional_research, trends as trends_module
 from seo_connect.scriptgen import ScriptGenError, generate_content
+from seo_connect import blogwriter
+from seo_connect.blogplans import DEFAULT_MIX, FUNNELS, BlogPlanStore, new_plan, pick_topics, plan_topics
+from seo_connect.blogskill import LANG_NAMES, build_skill, skill_name
+from seo_connect.planner import clean_keyword, is_foreign
 from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
 from seo_connect.answer_writer import AiAnswers, answers_for
 from seo_connect.youtube_account import (PendingSignIns, YouTubeAccount, YouTubeAuthError, auth_url,
@@ -232,6 +238,56 @@ class SocialInsights(BaseModel):
         return [t.strip()[:60] for t in value if t.strip()]
 
 
+class BlogBody(BaseModel):
+    """One blog slot of a campaign plan (as returned by /api/campaign) + the plan context it was written for."""
+    slot: dict[str, Any]
+    month: str = Field(pattern=r"^20\d\d-(0[1-9]|1[0-2])$")
+    territory: str = Field("", max_length=200)
+    tone: str = Field("", max_length=600)
+    language_plan: str = Field("", max_length=600)
+    regional_hook: str = Field("", max_length=600)
+    refresh: bool = False
+
+    @field_validator("slot")
+    @classmethod
+    def _small_slot(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(json.dumps(value, ensure_ascii=False, default=str)) > 20000:
+            raise ValueError("slot is too large")
+        if not str(value.get("title", "")).strip():
+            raise ValueError("slot needs a title")
+        return value
+
+
+class BlogPlanBody(BaseModel):
+    month: str = Field(pattern=r"^20\d\d-(0[1-9]|1[0-2])$")
+    place: str | None = Field(None, max_length=60, pattern=r"^[A-Za-z][A-Za-z0-9 .&'-]*$")  # city / state, optional
+    count: int = Field(30, ge=3, le=31)  # 30 = one blog a day for the month
+    languages: list[str] = Field(default_factory=lambda: ["en", "bn"], max_length=3)
+    mix: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_MIX))
+    seeds: list[str] = Field(default_factory=list, max_length=5)  # default: the project's example keywords
+    keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword research results
+    social: SocialInsights | None = None  # the latest Social listening run
+    use_trends: bool = True  # Google Trends for the head keywords
+
+    @field_validator("mix")
+    @classmethod
+    def _valid_mix(cls, value: dict[str, int]) -> dict[str, int]:
+        if set(value) - set(FUNNELS) or any(not 0 <= v <= 100 for v in value.values()) or not sum(value.values()):
+            raise ValueError("mix must give TOFU, MOFU and BOFU percentages")
+        return {f: int(value.get(f, 0)) for f in FUNNELS}
+
+    @field_validator("seeds")
+    @classmethod
+    def _clean_seeds(cls, value: list[str]) -> list[str]:
+        return [s.strip()[:60] for s in value if s.strip()]
+
+    @field_validator("languages")
+    @classmethod
+    def _known_languages(cls, value: list[str]) -> list[str]:
+        langs = ["en", *[l for l in dict.fromkeys(value) if l in LANG_NAMES and l != "en"]]
+        return langs[:3]
+
+
 class CampaignBody(RegionalBody):
     channel: Literal["instagram", "youtube", "facebook", "blog", "gbp", "google_ads"]
     per_week: int = Field(3, ge=1, le=7)
@@ -255,6 +311,7 @@ class AuditBody(BaseModel):
 class TrendsBody(BaseModel):
     keywords: list[str] = Field(min_length=1, max_length=5)
     state: str | None = Field(None, max_length=60, pattern=_PLACE)
+    city: str | None = Field(None, max_length=60, pattern=_PLACE)  # shown as its state broken down by city
     timeframe: Literal["day", "week", "month", "quarter", "year", "5years"] = "year"
 
     @field_validator("keywords")
@@ -469,6 +526,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     ai_answers = AiAnswers(ai_answers_file, table=table("ai_answers"))
     sign_ins = PendingSignIns()
     writing = asyncio.Semaphore(1)  # one batch of Claude answers at a time
+    blog_writers = asyncio.Semaphore(2)  # full blog articles: two at a time per server
     users = UserStore(users_file, table=table("users"), rbac=roles)
     sessions = Sessions()
     throttle = LoginThrottle()
@@ -715,11 +773,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def trends(body: TrendsBody) -> dict:
         """Google Trends: relative interest over time, related searches and interest by region."""
         try:
-            return await google_trends(body.keywords, body.state, body.timeframe, serpapi_key=S().serpapi_api_key)
+            return await google_trends(body.keywords, body.state, body.timeframe, serpapi_key=S().serpapi_api_key,
+                                       city=body.city if body.state else None)
         except TrendsError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    # ------------------------------------------------------------ site audit (SEO, GEO, agent readiness)
+    # ------------------------------------------------------------ site audit (SEO, GEO, AEO)
 
     audit_table = table("audits")
     audits: dict[str, dict] = {}  # file / memory mode only
@@ -806,6 +865,184 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             return await regional_brief(S(), territory, body.month, tuple(body.channels), refresh=body.refresh)
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------ blog planner (TOFU / MOFU / BOFU, saved per project)
+
+    blog_plans = BlogPlanStore(table("blog_plans"), folder=(audits_dir.parent / "blog_plans") if audits_dir else None)
+    planning_now: dict[str, dict] = {}  # project id -> who started the plan being researched, and when
+
+    @contextlib.asynccontextmanager
+    async def planning_slot(project_id: str, who: str | None):
+        """One plan at a time per project (research is heavy); other projects plan in parallel."""
+        planning_now[project_id] = {"by": who or "someone", "since": time.time()}
+        try:
+            yield
+        finally:
+            planning_now.pop(project_id, None)
+
+    def blog_plan_or_404(plan_id: str) -> dict:
+        plan = blog_plans.get(plan_id)
+        if plan is None or (plan.get("project_id") or projects.default_id) != P():
+            raise HTTPException(status_code=404, detail="Blog plan not found.")
+        return plan
+
+    @app.get("/api/blog-plans")
+    async def list_blog_plans() -> dict:
+        return {"items": await asyncio.to_thread(blog_plans.list, P(), projects.default_id)}
+
+    @app.get("/api/blog-plans/{plan_id}")
+    async def get_blog_plan(plan_id: str) -> dict:
+        return await asyncio.to_thread(blog_plan_or_404, plan_id)
+
+    @app.post("/api/blog-plans")
+    async def create_blog_plan(body: BlogPlanBody, request: Request) -> dict:
+        """Real searches for the project's keywords -> Claude topics per funnel stage -> no repeats -> saved plan."""
+        busy = planning_now.get(P())
+        if busy:
+            mins = max(1, round((time.time() - busy["since"]) / 60))
+            raise HTTPException(status_code=429, detail=(
+                f"{busy['by']} started a blog plan for this project {mins} minute{'s' if mins != 1 else ''} ago and it's "
+                "still researching (usually 3-6 minutes). Try again when it's done; it will appear under Saved blog plans."))
+        project = projects.find(P()) or {}
+        seeds = body.seeds or (project.get("sample_keywords") or [])[:3] or [S().specialty.split()[0].lower()]
+        user = getattr(request.state, "user", None)
+        async with planning_slot(P(), user["name"] if user else None):
+            demand: list[dict] = []
+            seen: set[str] = set()
+            for seed in seeds[:3]:
+                async with searches:
+                    try:
+                        found = await KeywordEngine(S(), transport=transport).run(KeywordRequest(
+                            keyword=seed, source="google", country="in", language="en", region=body.place))
+                    except (ValueError, FetchError):
+                        continue
+                for k in found.get("keywords", []):
+                    kw = clean_keyword(k["keyword"])
+                    if kw in seen or is_foreign(kw):
+                        continue
+                    seen.add(kw)
+                    demand.append({"search": kw, "intent": k.get("intent"), "funnel": k.get("funnel")})
+            studio = 0
+            for k in body.keywords:  # the team's own Keyword research run
+                kw = clean_keyword(k.keyword)
+                if kw in seen or is_foreign(kw) or k.brand == "competitor":
+                    continue
+                seen.add(kw)
+                studio += 1
+                demand.append({"search": kw, "intent": k.intent, "group": k.group, "from": "keyword research"})
+            where = resolve_place(body.place) if body.place else {"city": None, "state": None}
+
+            async def trends_step():
+                if not body.use_trends:
+                    return [], "turned off"
+                pool = [{"keyword": d["search"], "group": d.get("group") or "", "position": i} for i, d in enumerate(demand)]
+                result, error = await campaign_trends(pool, where["state"], seeds[0], transport=transport,
+                                                      serpapi_key=S().serpapi_api_key)
+                return compact_trends(result), error
+
+            async def social_step():
+                """A fresh social listening run (the latest posts, last month) for the main keyword in the place."""
+                query = f"{seeds[0]} {body.place}".strip() if body.place else seeds[0]
+                geo = ",".join(p for p in (where.get("city"), where.get("state"), "India") if p) if where.get("state") else None
+                try:
+                    async with searches:
+                        run = await asyncio.wait_for(Aggregator(S(), transport=transport).run(SearchRequest(
+                            query=query, limit=10, comments_per_item=5, geo_location=geo, time_range="month"),
+                            ALL_PLATFORMS), timeout=300)
+                except Exception:  # noqa: BLE001 - research is best effort; the plan still uses the rest
+                    return {}
+                ins = run.get("insights", {})
+                return {"run": query, "run_at": run.get("generated_at", ""),
+                        "open_questions": [q["question"] for q in ins.get("open_queries", []) if q.get("question")][:40],
+                        "pain_points": [" ".join(x for x in (p.get("title"), p.get("content_snippet")) if x)[:300]
+                                        for p in ins.get("pain_points", [])][:15],
+                        "trending_topics": [t["term"] for t in ins.get("trending_topics", []) if t.get("term")][:20],
+                        "results": run.get("total_results", 0)}
+
+            async def market_step():
+                """Web market research on the place for the month (events, language, culture, health context)."""
+                try:
+                    district = where.get("city") if where.get("city") else None
+                    territory = territory_from({"state": where.get("state"), "district": district}) if where.get("state") \
+                        else territory_from({})
+                except TerritoryError:
+                    territory = territory_from({"state": where.get("state")}) if where.get("state") else territory_from({})
+                try:
+                    return await regional_brief(S(), territory, body.month, ("blog",))
+                except ScriptGenError:
+                    return {}
+
+            (trend_rows, trends_error), fresh_social, market = await asyncio.gather(trends_step(), social_step(), market_step())
+            social = fresh_social
+            if body.social:  # the team's own last run adds its questions on top of the fresh one
+                saved = compact_social(body.social.model_dump())
+                for key in ("open_questions", "pain_points", "trending_topics"):
+                    social.setdefault(key, [])
+                    social[key] = list(dict.fromkeys([*social[key], *saved.get(key, [])]))
+                social.setdefault("run", saved.get("run"))
+            market_brief = (market or {}).get("brief") or {}
+            market_for_planner = {k: market_brief.get(k) for k in ("territory_summary", "languages", "events", "seasonal_context",
+                                  "cultural_nuances", "audience_insights", "local_search_terms", "sensitivities")} if market_brief else {}
+            existing = await asyncio.to_thread(blog_plans.existing_topics, P(), projects.default_id)
+            try:
+                candidates = await plan_topics(S(), month=body.month, place=body.place or "", count=body.count,
+                                               mix=body.mix, searches=demand, existing=existing,
+                                               trends=trend_rows, social=social, market=market_for_planner,
+                                               languages=body.languages)
+            except ScriptGenError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        topics = pick_topics(candidates, existing, body.count, body.mix)
+        if not topics:
+            raise HTTPException(status_code=409, detail="Every suggested topic repeats one already planned. Try another place or month.")
+        user = getattr(request.state, "user", None)
+        sources = {"searches": len(demand) - studio, "keyword_research": studio,
+                   "trends": len(trend_rows), "trends_note": "" if trend_rows else (trends_error or "no data"),
+                   "social_run": social.get("run") or "", "social_questions": len(social.get("open_questions") or []),
+                   "social_pain_points": len(social.get("pain_points") or []),
+                   "market": bool(market_brief), "market_events": len(market_brief.get("events") or [])}
+        research = {"searches": demand[:120], "trends": trend_rows, "social": social,
+                    "market": {"brief": market_brief, "sources": (market or {}).get("sources", [])[:15]} if market_brief else {}}
+        plan = new_plan(project_id=P(), month=body.month, place=body.place or "", mix=body.mix, topics=topics,
+                        by=user["name"] if user else None, searches_used=len(demand), sources=sources,
+                        languages=body.languages, research=research)
+        return await asyncio.to_thread(blog_plans.save, plan)
+
+    @app.get("/api/blog-plans/{plan_id}/skill")
+    async def blog_plan_skill(plan_id: str) -> Response:
+        """The plan as a Claude skill file: research, 30-day funnel calendar, human-voice and NMC writing rules."""
+        plan = await asyncio.to_thread(blog_plan_or_404, plan_id)
+        project = projects.find(plan.get("project_id") or projects.default_id) or {}
+        text = build_skill(plan, project)
+        name = skill_name(plan, project)
+        return Response(text, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}-SKILL.md"'})
+
+    @app.delete("/api/blog-plans/{plan_id}/items/{item_id}", status_code=204)
+    async def delete_blog_plan_item(plan_id: str, item_id: str) -> Response:
+        plan = await asyncio.to_thread(blog_plan_or_404, plan_id)
+        keep = [i for i in plan["items"] if i["id"] != item_id]
+        if len(keep) == len(plan["items"]):
+            raise HTTPException(status_code=404, detail="Topic not found.")
+        plan["items"] = keep
+        await asyncio.to_thread(blog_plans.save, plan)
+        return Response(status_code=204)
+
+    @app.delete("/api/blog-plans/{plan_id}", status_code=204)
+    async def delete_blog_plan(plan_id: str) -> Response:
+        await asyncio.to_thread(blog_plan_or_404, plan_id)
+        await asyncio.to_thread(blog_plans.delete, plan_id)
+        return Response(status_code=204)
+
+    @app.post("/api/campaign/blog")
+    async def campaign_blog(body: BlogBody) -> dict:
+        """The full article for one blog slot, in the project's field, checked for NMC claims and AI-sounding phrasing."""
+        context = {"month": body.month, "territory": body.territory, "tone": body.tone,
+                   "language_plan": body.language_plan, "regional_hook": body.regional_hook}
+        async with blog_writers:
+            try:
+                return await blogwriter.write_blog(S(), body.slot, context, refresh=body.refresh)
+            except ScriptGenError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/api/campaign")
     async def campaign(body: CampaignBody) -> dict:
@@ -1358,7 +1595,7 @@ def main() -> None:
                          f"({type(exc).__name__}). If it is the UAT server, check the SSH tunnel on port "
                          f"{settings.db_port} is running, or remove DB_HOST from .env to use local files.") from None
     if db is not None:
-        trends_module.CACHE_TABLE = regional_research.CACHE_TABLE = db.table("cache")
+        trends_module.CACHE_TABLE = regional_research.CACHE_TABLE = blogwriter.CACHE_TABLE = db.table("cache")
         print(f"Database: PostgreSQL {settings.db_name} at {settings.db_host}:{settings.db_port}")
     else:
         print("Database: none (DB_HOST not set) - using JSON files in data/")

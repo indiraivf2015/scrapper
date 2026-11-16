@@ -1,4 +1,4 @@
-"""Site audit: technical SEO, AI-search readiness (GEO) and AI-agent readiness for one website.
+"""Site audit: technical SEO, AI-search readiness (GEO) and answer-engine readiness (AEO) for one website.
 
 Crawls up to N pages of one site (same host only), reads robots.txt, sitemap.xml and llms.txt, and runs a set of
 checks. Each check scores 0..1 and belongs to one area; an area's score is the weighted average of its checks
@@ -180,6 +180,28 @@ def _jsonld_types(soup: BeautifulSoup) -> tuple[list[str], list[dict[str, Any]]]
     return types, items
 
 
+_QUESTION_HEAD = re.compile(r"^(what|why|how|when|where|which|who|whom|whose|is|are|can|could|does|do|did|should|"
+                            r"will|would|has|have|kya|kaise|kab|kyun|kitna|kitne)\b", re.I)
+
+
+def _is_question_heading(text: str) -> bool:
+    text = text.strip()
+    return text.endswith("?") or bool(_QUESTION_HEAD.match(text))
+
+
+def _answer_after(heading) -> int:
+    """Words in the first paragraph (or list) right after a heading, before the next heading."""
+    for node in heading.find_all_next(["h1", "h2", "h3", "h4", "p", "ul", "ol", "dd", "div"]):
+        if node.name in ("h1", "h2", "h3", "h4"):
+            return 0
+        if node.name == "div" and (node.find(["p", "h2", "h3", "ul", "ol"]) or not node.get_text(strip=True)):
+            continue  # a wrapper: its own children are checked next
+        words = len(node.get_text(" ", strip=True).split())
+        if words:
+            return words
+    return 0
+
+
 def parse_page(f: Fetched, site_host: str) -> dict[str, Any]:
     soup = BeautifulSoup(f.text, "html.parser")
     for t in soup(["script", "style", "noscript", "template"]):
@@ -201,7 +223,14 @@ def parse_page(f: Fetched, site_host: str) -> dict[str, Any]:
         elif href.startswith("tel:"):
             links.append((href, label))
     images = soup.find_all("img")
-    headings = [h.get_text(" ", strip=True) for h in soup.find_all(["h2", "h3"])]
+    heading_tags = soup.find_all(["h2", "h3"])
+    headings = [h.get_text(" ", strip=True) for h in heading_tags]
+    q_tags = [h for h in heading_tags if _is_question_heading(h.get_text(" ", strip=True))]
+    answer_words = [_answer_after(h) for h in q_tags]
+    chrome = {id(n) for box in soup.find_all(["nav", "header", "footer"]) for n in box.find_all(["ol", "ul", "table"])}
+    lists_tables = sum(1 for n in soup.find_all(["ol", "table"]) if id(n) not in chrome) + \
+        sum(1 for n in soup.find_all("ul") if id(n) not in chrome and len(n.find_all("li", recursive=False)) >= 3
+            and n.find_parent(["main", "article"]) is not None)
     https_page = f.final_url.startswith("https://")
     mixed = https_page and any((t.get("src") or t.get("href") or "").startswith("http://")
                                for t in soup.find_all(["img", "script", "iframe", "link"]) if t.name != "a")
@@ -224,7 +253,9 @@ def parse_page(f: Fetched, site_host: str) -> dict[str, Any]:
         "booking_links": [h for h, label in links if BOOKING_WORDS.search(label) or BOOKING_WORDS.search(h)],
         "forms": len(soup.find_all("form")),
         "schema_types": types, "schema_items": items,
-        "question_headings": sum(1 for h in headings if h.endswith("?")),
+        "question_headings": len(q_tags),
+        "concise_answers": sum(1 for w in answer_words if 20 <= w <= 80),  # snippet / voice-answer length
+        "lists_tables": lists_tables,
         "has_author": bool(re.search(r"\b(reviewed by|medically reviewed|written by|author)\b|\bDr\.\s", text, re.I))
         or any(t in ("Person", "Physician") for t in types),
         "has_dates": bool(meta.get("article:modified_time") or meta.get("article:published_time")
@@ -342,7 +373,7 @@ async def pagespeed(url: str, key: str | None, client: httpx.AsyncClient) -> dic
 @dataclass
 class Check:
     id: str
-    area: str            # seo | geo | agent
+    area: str            # seo | geo | aeo
     title: str
     weight: int
     score: float | None  # 0..1, None = not checked
@@ -491,12 +522,6 @@ def run_checks(site: dict[str, Any], speed: dict[str, Any] | None) -> tuple[list
                    "sameAs links tie the brand to its profiles." if same_as else "No sameAs links in structured data.",
                    "List official profiles (Wikipedia, LinkedIn, YouTube, Instagram, Google Business) in sameAs."))
     if content:
-        c.append(_ratio_check("faq", "geo", "Question-and-answer content", 10, content,
-                              lambda p: not (p["question_headings"] or "FAQPage" in p["schema_types"]),
-                              "Content pages answer questions directly.",
-                              "{n} of {total} content pages have no question headings or FAQ schema.",
-                              "Add an FAQ block: real patient questions as H2/H3, a 2–3 sentence direct answer first, "
-                              "plus FAQPage schema."))
         c.append(_ratio_check("eeat_author", "geo", "Medical author / reviewer shown", 12, content,
                               lambda p: not p["has_author"], "Content shows who wrote or reviewed it.",
                               "{n} of {total} content pages don't say which doctor wrote or reviewed them.",
@@ -514,59 +539,73 @@ def run_checks(site: dict[str, Any], speed: dict[str, Any] | None) -> tuple[list
                               "Content pages go into depth.", "{n} of {total} content pages are under 600 words.",
                               "Cover each topic fully: what it is, who it's for, steps, risks, costs, success factors."))
     else:
-        for cid, title, w in (("faq", "Question-and-answer content", 10), ("eeat_author", "Medical author / reviewer shown", 12),
+        for cid, title, w in (("eeat_author", "Medical author / reviewer shown", 12),
                               ("eeat_dates", "Published / updated dates", 6), ("citations", "Cites authoritative sources", 8),
                               ("depth", "In-depth answers (600+ words)", 6)):
             c.append(Check(cid, "geo", title, w, None, "No content pages found to check.", ""))
 
-    # ---- Agentic (AI agents that compare, call or book for a user)
+    # GEO: AI assistants that open a page for a user while answering (ChatGPT-User, Claude-User, Perplexity-User)
     agent_bots = [b for b in bots if b["role"] == "agent"]
     blocked_agents = [f"{b['agent']} ({b['label']})" for b in agent_bots if not b["allowed"]]
-    c.append(Check("agent_access", "agent", "AI agents allowed to visit", 12, 1 - len(blocked_agents) / len(agent_bots),
-                   "ChatGPT, Claude and Perplexity agents can open pages for users." if not blocked_agents
+    c.append(Check("agent_access", "geo", "AI assistants can open pages for users", 6, 1 - len(blocked_agents) / len(agent_bots),
+                   "ChatGPT, Claude and Perplexity can open pages while answering a user." if not blocked_agents
                    else "Blocked in robots.txt: " + ", ".join(blocked_agents),
                    "Allow ChatGPT-User, Claude-User and Perplexity-User in robots.txt.", blocked_agents))
-    clinic_ok = bool(clinic_items)
-    c.append(Check("clinic_schema", "agent", "Clinic details as structured data", 14, 1.0 if clinic_ok else 0.0,
-                   "MedicalClinic/LocalBusiness schema found." if clinic_ok else "No MedicalClinic or LocalBusiness schema.",
-                   "Add MedicalClinic JSON-LD per centre (Schema & llms.txt page) so agents can read services and locations."))
+
+    # ---- AEO (chosen as THE answer: featured snippets, People Also Ask, AI Overviews, voice assistants)
+    if content:
+        c.append(_ratio_check("aeo_questions", "aeo", "Questions as headings", 14, content,
+                              lambda p: not p["question_headings"], "Content pages use real questions as headings.",
+                              "{n} of {total} content pages have no question headings (H2/H3).",
+                              "Turn sections into the questions patients search, e.g. \u201cWhat is the cost of IVF?\u201d, as H2/H3."))
+        asked = [p for p in content if p["question_headings"]]
+        if asked:
+            c.append(_ratio_check("aeo_answer_first", "aeo", "Short direct answer under each question", 16, asked,
+                                  lambda p: p["concise_answers"] * 2 < p["question_headings"],
+                                  "Questions are answered in 20\u201380 words straight away.",
+                                  "{n} of {total} pages with questions don't answer most of them in 20\u201380 words right below the heading.",
+                                  "Start each answer with one 40\u201360-word paragraph that fully answers the question, then add detail. "
+                                  "This is the text featured snippets and voice assistants read out."))
+            c.append(_ratio_check("aeo_faq_schema", "aeo", "FAQ schema on question pages", 10, asked,
+                                  lambda p: "FAQPage" not in p["schema_types"] and "QAPage" not in p["schema_types"],
+                                  "Pages with questions carry FAQPage schema.",
+                                  "{n} of {total} pages with questions have no FAQPage schema.",
+                                  "Add FAQPage JSON-LD with the same questions and answers shown on the page (Schema & llms.txt page)."))
+        else:
+            for cid, title, w in (("aeo_answer_first", "Short direct answer under each question", 16),
+                                  ("aeo_faq_schema", "FAQ schema on question pages", 10)):
+                c.append(Check(cid, "aeo", title, w, None, "No pages with question headings to check yet.", ""))
+        c.append(_ratio_check("aeo_lists", "aeo", "Steps and comparisons as lists or tables", 8, content,
+                              lambda p: not p["lists_tables"], "Content uses numbered steps, lists or tables.",
+                              "{n} of {total} content pages have no numbered list, list or table in the main content.",
+                              "Show processes as numbered steps and comparisons (costs, options) as tables: the formats snippets lift."))
+    else:
+        for cid, title, w in (("aeo_questions", "Questions as headings", 14), ("aeo_answer_first", "Short direct answer under each question", 16),
+                              ("aeo_faq_schema", "FAQ schema on question pages", 10), ("aeo_lists", "Steps and comparisons as lists or tables", 8)):
+            c.append(Check(cid, "aeo", title, w, None, "No content pages found to check.", ""))
     fields = {"address": "address", "telephone": "telephone", "openingHours": "opening hours", "geo": "map coordinates"}
     present = {k for i in clinic_items for k in fields if i.get(k) or (k == "openingHours" and i.get("openingHoursSpecification"))}
     missing_fields = [label for k, label in fields.items() if k not in present]
-    c.append(Check("clinic_fields", "agent", "Address, phone, hours and location", 12,
-                   None if not clinic_ok else len(present) / len(fields),
-                   "Add clinic schema first." if not clinic_ok else
-                   ("All key clinic fields present." if not missing_fields else "Missing: " + ", ".join(missing_fields)),
-                   "Fill address, telephone, openingHoursSpecification and geo for every centre."))
-    tel = sorted({t for p in html for t in p["tel_links"]})
-    c.append(Check("tel", "agent", "Click-to-call phone number", 8, 1.0 if tel else 0.0,
-                   f"Phone links found: {', '.join(tel[:3])}" if tel else "No tel: links, so agents can't hand off a call.",
-                   'Link phone numbers as <a href="tel:+91…">.'))
-    booking = sorted({b for p in html for b in p["booking_links"]})
-    c.append(Check("booking_path", "agent", "Clear booking / appointment path", 12, 1.0 if booking else 0.0,
-                   f"Booking links found ({len(booking)})." if booking else "No link clearly labelled book/appointment/consult.",
-                   "Give the appointment page a clear URL (e.g. /book-appointment) and link it as 'Book appointment'.",
-                   booking[:5]))
-    action = any(i.get("potentialAction") for i in items) or any(t in types for t in ("ReserveAction", "ScheduleAction"))
-    c.append(Check("actions", "agent", "Machine-readable booking action", 8, 1.0 if action else 0.0,
-                   "Schema declares a booking action." if action else "No potentialAction (ReserveAction) in schema.",
-                   "Add potentialAction: ReserveAction with the booking URL to the clinic schema."))
-    c.append(Check("physician_schema", "agent", "Doctors as structured data", 8, 1.0 if "Physician" in types else 0.0,
+    c.append(Check("clinic_schema", "aeo", "Clinic answers: address, phone, hours", 12,
+                   0.0 if not clinic_items else len(present) / len(fields),
+                   "No MedicalClinic or LocalBusiness schema, so \u201cnear me\u201d answers can't use your details." if not clinic_items else
+                   ("Clinic schema with address, phone, hours and location." if not missing_fields else "Clinic schema is missing: " + ", ".join(missing_fields)),
+                   "Add MedicalClinic JSON-LD per centre with address, telephone, openingHoursSpecification and geo "
+                   "(Schema & llms.txt page)."))
+    c.append(Check("physician_schema", "aeo", "Doctors as structured data", 6, 1.0 if "Physician" in types else 0.0,
                    "Physician schema found." if "Physician" in types else "No Physician schema for your doctors.",
                    "Add Physician JSON-LD on each doctor page (name, specialty, qualifications, clinic)."))
     if html:
-        c.append(_ratio_check("rendered", "agent", "Content readable without JavaScript", 10, html, lambda p: p["words"] < 80,
+        c.append(_ratio_check("rendered", "aeo", "Answers readable without JavaScript", 10, html, lambda p: p["words"] < 80,
                               "Pages show their content in the HTML.",
                               "{n} of {total} pages show almost no text without JavaScript.",
-                              "Render main content on the server so agents and crawlers that don't run JavaScript can read it."))
-    c.append(Check("agent_llms", "agent", "llms.txt guide for agents", 6, 1.0 if site["llms_txt"] else 0.0,
-                   "llms.txt found." if site["llms_txt"] else "No /llms.txt.", "Publish /llms.txt (draft generated below)."))
+                              "Render the main content on the server: many answer engines don't run JavaScript."))
     return c, bots
 
 
 def area_scores(checks: list[Check]) -> dict[str, dict[str, Any]]:
     out = {}
-    for area in ("seo", "geo", "agent"):
+    for area in ("seo", "geo", "aeo"):
         mine = [c for c in checks if c.area == area and c.score is not None]
         total = sum(c.weight for c in mine)
         out[area] = {"score": round(100 * sum(c.weight * c.score for c in mine) / total) if total else None,

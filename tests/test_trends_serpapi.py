@@ -71,3 +71,18 @@ def test_serpapi_errors_are_readable():
         return httpx.Response(401, json={"error": "Invalid API key."})
     with pytest.raises(Exception, match="SerpApi Google Trends: Invalid API key"):
         asyncio.run(google_trends(["ivf"], None, transport=httpx.MockTransport(handler), serpapi_key="bad"))
+
+
+def test_city_is_picked_out_of_its_state(monkeypatch):
+    import asyncio
+    from seo_connect import trends
+
+    async def fake(keywords, state, timeframe, transport, serpapi_key, city):
+        assert state == "West Bengal" and city == "Kolkata"
+        return {"keywords": keywords, "state": state, "by_region": [
+            {"region": "Siliguri", "values": [100]}, {"region": "Kolkata", "values": [87]}]}
+
+    monkeypatch.setattr(trends, "_trends", fake)
+    out = asyncio.run(trends.google_trends(["ivf"], "West Bengal", city="Kolkata"))
+    assert out["city_rank"] == 2 and out["city_values"] == [87]
+    assert trends._same_city("Bangalore", "Bengaluru") and not trends._same_city("Kolkata", "Howrah")

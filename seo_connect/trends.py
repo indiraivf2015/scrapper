@@ -86,15 +86,17 @@ async def _get(client: httpx.AsyncClient, path: str, params: dict[str, Any]) -> 
         raise TrendsBlocked(str(exc)) from exc
 
 
-async def google_trends(keywords: list[str], state: str | None = None, timeframe: str = "year",
+async def _trends(keywords: list[str], state: str | None = None, timeframe: str = "year",
                         transport: httpx.AsyncBaseTransport | None = None,
-                        serpapi_key: str | None = None) -> dict[str, Any]:
+                        serpapi_key: str | None = None, city: str | None = None) -> dict[str, Any]:
     """Up to 5 keywords compared in one place (India or one state) over one period."""
     keywords = [k.strip() for k in keywords if k.strip()][:5]
     if not keywords:
         raise TrendsError("Give at least one keyword.")
     geo, time = geo_code(state), TIMEFRAMES.get(timeframe, TIMEFRAMES["year"])
-    cache_key = hashlib.sha256(json.dumps([keywords, geo, time]).encode()).hexdigest()[:20]
+    # India can't be filtered below state level: a city runs for its state, broken down by city
+    resolution = "CITY" if city else None
+    cache_key = hashlib.sha256(json.dumps([keywords, geo, time] + ([resolution] if resolution else [])).encode()).hexdigest()[:20]
     cache = CACHE_DIR / f"{cache_key}.json"
     if transport is None and CACHE_TABLE is not None:
         hit = CACHE_TABLE.get_fresh(f"trends:{cache_key}", CACHE_SECONDS)
@@ -103,12 +105,12 @@ async def google_trends(keywords: list[str], state: str | None = None, timeframe
     elif transport is None and cache.is_file() and clock.time() - cache.stat().st_mtime < CACHE_SECONDS:
         return {**json.loads(cache.read_text(encoding="utf-8")), "cached": True}
     try:
-        points, regions, related = await _direct(keywords, geo, time, transport)
+        points, regions, related = await _direct(keywords, geo, time, transport, resolution)
         source = "Google Trends"
     except TrendsBlocked:
         if not serpapi_key:
             raise
-        points, regions, related = await _serpapi(keywords, geo, time, serpapi_key, transport)
+        points, regions, related = await _serpapi(keywords, geo, time, serpapi_key, transport, resolution)
         source = "Google Trends via SerpApi"
     result = {"keywords": keywords, "geo": geo, "state": state, "timeframe": timeframe, "points": points,
               "summary": [_summary(k, [p["values"][i] for p in points if len(p["values"]) > i])
@@ -125,7 +127,30 @@ async def google_trends(keywords: list[str], state: str | None = None, timeframe
     return {**result, "cached": False}
 
 
-async def _direct(keywords: list[str], geo: str, time: str, transport) -> tuple[list, list, dict]:
+CITY_ALIASES = {"kolkata": {"calcutta"}, "mumbai": {"bombay"}, "chennai": {"madras"}, "bengaluru": {"bangalore"},
+                "gurugram": {"gurgaon"}, "vadodara": {"baroda"}, "thiruvananthapuram": {"trivandrum"},
+                "puducherry": {"pondicherry"}, "prayagraj": {"allahabad"}, "kochi": {"cochin"}, "mysuru": {"mysore"}}
+
+
+def _same_city(a: str, b: str) -> bool:
+    a, b = a.strip().lower(), b.strip().lower()
+    return a == b or b in CITY_ALIASES.get(a, set()) or a in CITY_ALIASES.get(b, set())
+
+
+async def google_trends(keywords: list[str], state: str | None = None, timeframe: str = "year",
+                        transport: httpx.AsyncBaseTransport | None = None,
+                        serpapi_key: str | None = None, city: str | None = None) -> dict[str, Any]:
+    """Up to 5 keywords in India, one state, or one city (Google Trends filters India by state at most, so a city
+    is shown as its state broken down by city, with that city's own row picked out)."""
+    result = await _trends(keywords, state, timeframe, transport, serpapi_key, city)
+    if not city:
+        return result
+    rank = next((i for i, r in enumerate(result["by_region"]) if _same_city(city, r.get("region") or "")), None)
+    return {**result, "city": city, "city_rank": None if rank is None else rank + 1,
+            "city_values": None if rank is None else result["by_region"][rank]["values"]}
+
+
+async def _direct(keywords: list[str], geo: str, time: str, transport, resolution: str | None = None) -> tuple[list, list, dict]:
     """The endpoints the trends.google.com page itself calls."""
     common = {"hl": "en-US", "tz": "-330"}
     async with httpx.AsyncClient(headers=_HEADERS, timeout=20, follow_redirects=True, transport=transport) as client:
@@ -136,6 +161,8 @@ async def _direct(keywords: list[str], geo: str, time: str, transport) -> tuple[
                 "category": 0, "property": ""})})
             widgets = {w["id"]: w for w in explore.get("widgets", [])}
             series = await _widget(client, widgets, "TIMESERIES", "/trends/api/widgetdata/multiline", common)
+            if resolution and "GEO_MAP" in widgets:
+                widgets["GEO_MAP"]["request"]["resolution"] = resolution
             by_region = await _widget(client, widgets, "GEO_MAP", "/trends/api/widgetdata/comparedgeo", common)
             related = {}
             for wid, w in widgets.items():
@@ -154,7 +181,8 @@ async def _direct(keywords: list[str], geo: str, time: str, transport) -> tuple[
     return points, regions, related
 
 
-async def _serpapi(keywords: list[str], geo: str, time: str, key: str, transport) -> tuple[list, list, dict]:
+async def _serpapi(keywords: list[str], geo: str, time: str, key: str, transport,
+                   resolution: str | None = None) -> tuple[list, list, dict]:
     """The same three views from SerpApi's official Google Trends engine (an API call, not page scraping)."""
     from .http import API_USER_AGENT  # local import keeps trends.py importable on its own
 
@@ -184,11 +212,11 @@ async def _serpapi(keywords: list[str], geo: str, time: str, key: str, transport
         series = await call(client, q=q, data_type="TIMESERIES")
         regions = []
         if len(keywords) == 1:
-            geo_data = await call(client, q=q, data_type="GEO_MAP_0")
+            geo_data = await call(client, q=q, data_type="GEO_MAP_0", **({"region": resolution} if resolution else {}))
             regions = [{"region": g.get("location"), "values": [g.get("extracted_value", 0)]}
                        for g in geo_data.get("interest_by_region", []) if g.get("extracted_value")]
         else:
-            geo_data = await call(client, q=q, data_type="GEO_MAP")
+            geo_data = await call(client, q=q, data_type="GEO_MAP", **({"region": resolution} if resolution else {}))
             for g in geo_data.get("compared_breakdown_by_region", []):
                 by_query = {v.get("query"): v.get("extracted_value", 0) for v in g.get("values", [])}
                 values = [by_query.get(k, 0) for k in keywords]

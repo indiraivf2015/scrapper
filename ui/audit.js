@@ -5,7 +5,7 @@ import { $, describeError, download, el, link, pkey } from "./common.js";
 import { confirmDialog } from "./dialog.js";
 import { can, projectHints } from "./auth.js";
 
-const AREAS = { seo: "SEO", geo: "GEO · AI search", agent: "AI agents" };
+const AREAS = { seo: "SEO", geo: "GEO · AI search", aeo: "AEO · Answer engines" };
 const STATUS = { fail: "Fix", warn: "Improve", pass: "Passed", na: "Not checked" };
 const ROLE = { search: "AI search / answers", agent: "Browses for a user", training: "Model training" };
 const st = { audit: null, tab: "issues", area: "all", history: [] };
@@ -68,7 +68,8 @@ async function loadHistory() {
   $("audit-history-table").hidden = !st.history.length;
   $("audit-history").replaceChildren(...st.history.map((a) => el("tr", {},
     el("td", { class: "kw-cell" }, el("a", { href: "#audit", onclick: (e) => { e.preventDefault(); openAudit(a.id); } }, a.site.replace(/^https?:\/\//, ""))),
-    ...["seo", "geo", "agent"].map((k) => el("td", { class: "num" }, el("span", { class: `score-pill ${band(a.scores[k])}` }, a.scores[k] ?? "–"))),
+    ...["seo", "geo", "aeo"].map((k) => el("td", { class: "num" }, el("span", { class: `score-pill ${band(a.scores[k])}`,
+      title: k === "aeo" && a.scores.aeo == null ? "Audited before AEO existed: run the audit again" : "" }, a.scores[k] ?? "–"))),
     el("td", {}, `${a.pages_crawled} pages`),
     el("td", { class: "muted" }, when(a.audited_at)),
     el("td", {}, el("div", { class: "row-actions" },
@@ -95,8 +96,8 @@ async function removeAudit(a) {
 
 // ---------------------------------------------------------------- results
 
-const AREA_SUB = { seo: "Google and Bing", geo: "ChatGPT, Claude, Perplexity, AI Overviews", agent: "Find, call and book via AI" };
-const AREA_SHORT = { seo: "SEO", geo: "GEO", agent: "Agent readiness" };
+const AREA_SUB = { seo: "Google and Bing", geo: "ChatGPT, Claude, Perplexity, AI Overviews", aeo: "Featured snippets, People Also Ask, voice" };
+const AREA_SHORT = { seo: "SEO", geo: "GEO", aeo: "AEO" };
 const SVG = "http://www.w3.org/2000/svg";
 const grade = (s) => (s == null ? "Not scored" : s >= 90 ? "Excellent" : s >= 80 ? "Good" : s >= 50 ? "Needs work" : "Poor");
 
@@ -156,7 +157,7 @@ function showResult(audit) {
 function renderFilter() {
   const box = $("audit-filter");
   box.hidden = st.tab !== "issues";
-  box.replaceChildren(...[["all", "All"], ["seo", "SEO"], ["geo", "GEO"], ["agent", "Agents"]].map(([key, label]) =>
+  box.replaceChildren(...[["all", "All"], ["seo", "SEO"], ["geo", "GEO"], ["aeo", "AEO"]].map(([key, label]) =>
     el("button", { type: "button", role: "radio", "aria-checked": String(st.area === key),
       onclick: () => { st.area = key; renderTab(); } }, label)));
 }

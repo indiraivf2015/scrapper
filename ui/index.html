@@ -12,8 +12,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/static/styles.css?v=29">
-  <script type="module" src="/static/app.js?v=29"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=40">
+  <script type="module" src="/static/app.js?v=40"></script>
 </head>
 <body data-auth="pending">
   <!-- Sign in (shown until /api/auth/me says who you are) -->
@@ -105,7 +105,7 @@
           <div><dt>NMC</dt><dd>checks on every brief</dd></div>
         </dl>
       </div>
-      <p class="login-foot">SEO Connect · Indira IVF marketing</p>
+      <p class="login-foot">&copy; <span data-year>2026</span> SEO Connect. All rights reserved.</p>
     </aside>
   </div>
 
@@ -133,6 +133,9 @@
         <a href="#keywords" data-perm="CAMPAIGNS_CALENDAR_VIEW">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
           <span>Keyword calendar</span></a>
+        <a href="#blogs" data-perm="CAMPAIGNS_BLOGS_VIEW">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7M9 15.5h7M9 19h4"/></svg>
+          <span>Blog planner</span></a>
         <a href="#replies" data-perm="CAMPAIGNS_REPLIES_VIEW">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>
           <span>Reply queue</span></a>
@@ -211,7 +214,7 @@
   <main class="wrap" id="audit-view" hidden>
     <div class="page-head">
       <h1>Site audit</h1>
-      <p class="muted">Check a website for technical SEO, AI-search visibility (GEO) and AI-agent readiness.</p>
+      <p class="muted">Check a website for technical SEO, AI-search visibility (GEO) and answer-engine optimization (AEO).</p>
     </div>
     <form id="audit-form" class="card search" autocomplete="off" novalidate>
       <div class="search-row">
@@ -250,7 +253,7 @@
       <div class="table-wrap">
         <table class="ex-table" id="audit-history-table">
           <thead><tr><th scope="col">Website</th><th scope="col" class="num">SEO</th><th scope="col" class="num">GEO</th>
-            <th scope="col" class="num">Agent</th><th scope="col">Pages</th><th scope="col">Audited</th>
+            <th scope="col" class="num">AEO</th><th scope="col">Pages</th><th scope="col">Audited</th>
             <th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
           <tbody id="audit-history"></tbody>
         </table>
@@ -262,7 +265,7 @@
   <main class="wrap" id="schema-view" hidden>
     <div class="page-head">
       <h1>Schema &amp; llms.txt</h1>
-      <p class="muted">Structured data and AI guides that search engines, AI answers and AI agents can read.</p>
+      <p class="muted">Structured data and AI guides that search engines, answer engines and AI assistants can read.</p>
     </div>
     <div class="rq-toolbar">
       <div id="schema-tabs" class="tabs" role="tablist" aria-label="What to generate">
@@ -687,6 +690,15 @@
         <p class="card-sub muted">Drag a card to another day to reschedule. Click a card for the full brief.
           Popularity is Google's autocomplete rank, not search volume.</p>
         <div id="cal-region" class="cal-region"></div>
+        <div id="cal-blogs" class="cal-blogs" hidden>
+          <div><b>Blog articles</b> <span id="cal-blog-progress" class="muted small" aria-live="polite"></span></div>
+          <div class="ex-actions">
+            <button id="cal-blog-all" class="btn btn-primary btn-sm" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN">Write all blogs</button>
+            <button id="cal-blog-stop" class="btn btn-ghost btn-sm" type="button" hidden>Stop</button>
+            <button id="cal-blog-md" class="btn btn-ghost btn-sm" type="button" disabled>Download all (.md)</button>
+            <button id="cal-blog-html" class="btn btn-ghost btn-sm" type="button" disabled>Download all (.html)</button>
+          </div>
+        </div>
         <div id="calendar" class="calendar"></div>
       </section>
 
@@ -727,12 +739,105 @@
         <div id="item-script" class="script-out" aria-live="polite"></div>
         <div class="step-actions">
           <button id="item-gen" class="btn btn-ghost btn-gen" type="button" title="What the video / blog / post must achieve and contain">Generate brief</button>
+          <button id="item-blog" class="btn btn-ghost" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN" hidden>Write full blog</button>
           <button id="item-copy" class="btn btn-ghost" type="button">Copy brief</button>
           <button id="item-scan" class="btn btn-ghost" type="button">Market-scan this keyword</button>
           <button class="btn btn-primary" value="close">Close</button>
         </div>
       </form>
     </dialog>
+  </main>
+
+  <main class="wrap" id="blogs-view" hidden>
+    <div class="page-head">
+      <h1>Blog planner</h1>
+      <p class="muted">Runs the market research, Google searches, Trends and a fresh social listening for your place, plans
+        30 days of blogs across the patient funnel, and gives you a Claude skill file to write them in a human voice,
+        in English and your local language, within the NMC rules. Every plan is saved; topics never repeat.</p>
+    </div>
+
+    <div class="funnel-guide">
+      <div class="fg-step fg-tofu"><b>TOFU · Awareness</b><span>Attract: symptoms, causes, tests, when to get checked.</span></div>
+      <div class="fg-step fg-mofu"><b>MOFU · Consideration</b><span>Build trust: choosing a centre, costs explained, options compared, questions to ask.</span></div>
+      <div class="fg-step fg-bofu"><b>BOFU · Conversion</b><span>Convert: first consultation, documents, counselling, estimates, how to book.</span></div>
+    </div>
+
+    <form id="bp-form" class="card" autocomplete="off" novalidate>
+      <div class="form-grid bp-grid">
+        <label>Month <input id="bp-month" type="month" required></label>
+        <label>Place <span class="hint">optional</span>
+          <input id="bp-place" type="text" list="region-list" maxlength="60" placeholder="e.g. Kolkata"></label>
+        <label>Number of blogs
+          <select id="bp-count"><option>8</option><option>12</option><option>20</option><option value="30" selected>30 (one a day)</option></select></label>
+        <label>Second language
+          <select id="bp-lang">
+            <option value="bn" selected>Bengali (বাংলা)</option><option value="hi">Hindi (हिन्दी)</option>
+            <option value="mr">Marathi (मराठी)</option><option value="gu">Gujarati (ગુજરાતી)</option>
+            <option value="ta">Tamil (தமிழ்)</option><option value="te">Telugu (తెలుగు)</option>
+            <option value="kn">Kannada (ಕನ್ನಡ)</option><option value="or">Odia (ଓଡ଼ିଆ)</option>
+            <option value="as">Assamese (অসমীয়া)</option><option value="pa">Punjabi (ਪੰਜਾਬੀ)</option>
+            <option value="ml">Malayalam (മലയാളം)</option><option value="">None (English only)</option>
+          </select></label>
+        <label>Topic keywords <span class="hint">optional</span>
+          <input id="bp-seeds" type="text" maxlength="200" placeholder="Project keywords" data-ph="{kws}"></label>
+      </div>
+      <fieldset class="bp-mix">
+        <legend>Funnel mix <span class="hint muted">most weight on MOFU and BOFU</span></legend>
+        <label class="mix-field fg-tofu">TOFU % <input id="bp-tofu" type="number" min="0" max="100" value="15"></label>
+        <label class="mix-field fg-mofu">MOFU % <input id="bp-mofu" type="number" min="0" max="100" value="35"></label>
+        <label class="mix-field fg-bofu">BOFU % <input id="bp-bofu" type="number" min="0" max="100" value="50"></label>
+        <p id="bp-split" class="muted small bp-split"></p>
+      </fieldset>
+      <fieldset class="bp-sources">
+        <legend>Research used <span class="hint muted">the more you use, the sharper the topics</span></legend>
+        <label class="check"><input type="checkbox" checked disabled><span><b>Market research</b>
+          <span class="muted small block">Web research on the place for the month: festivals and events, language and tone, culture, season, health context. Always on.</span></span></label>
+        <label class="check"><input type="checkbox" checked disabled><span><b>Social listening (fresh)</b>
+          <span class="muted small block">A new run on Google, YouTube, Instagram, Facebook, Reddit and Quora for the last month. Always on.</span></span></label>
+        <label class="check"><input type="checkbox" checked disabled><span><b>Live Google searches</b>
+          <span class="muted small block">Autocomplete for the project's keywords, local to the place. Always on.</span></span></label>
+        <label class="check" id="bp-src-kw-row"><input id="bp-src-kw" type="checkbox" checked><span><b>Keyword research</b>
+          <span id="bp-src-kw-hint" class="muted small block"></span></span></label>
+        <label class="check" id="bp-src-social-row"><input id="bp-src-social" type="checkbox" checked><span><b>Your last Social listening run</b>
+          <span id="bp-src-social-hint" class="muted small block"></span></span></label>
+        <label class="check"><input id="bp-src-trends" type="checkbox" checked><span><b>Google Trends</b>
+          <span class="muted small block">What's rising or falling in the place, so timely topics come first.</span></span></label>
+      </fieldset>
+      <div class="step-actions">
+        <button id="bp-run" class="btn btn-primary" type="submit" data-perm-disable="CAMPAIGNS_BLOGS_RUN">Research and plan</button>
+      </div>
+      <p id="bp-progress" class="progress" hidden><span class="spinner" aria-hidden="true"></span><span>Researching the market, searches, Trends and social listening, then planning every day across the funnel and checking for repeats… usually 3–6 minutes.</span></p>
+      <p id="bp-msg" class="notice" hidden></p>
+    </form>
+
+    <section id="bp-plan" class="card" hidden>
+      <div class="summary-head">
+        <div><h2 id="bp-title"></h2><p id="bp-sub" class="muted small"></p></div>
+        <div class="summary-actions">
+          <button id="bp-skill" class="btn btn-primary" type="button">Download Claude skill (.md)</button>
+          <button id="bp-skill-copy" class="btn btn-ghost" type="button">Copy skill</button>
+        </div>
+      </div>
+      <div class="skill-howto">
+        <b>How to use the skill:</b> give the .md file to Claude (add it to a Claude Project, or install it as a skill in Claude Code)
+        and ask “Write day 1”, “Write the blog for 5 December” or “Write days 1 to 3”. Claude writes each blog in English and
+        the second language, in a human voice, within the NMC rules, from the research below.
+      </div>
+      <div id="bp-research" class="bp-research"></div>
+      <div id="bp-funnels" class="bp-funnels"></div>
+    </section>
+
+    <section class="card ex-history">
+      <div class="ex-history-head"><h2>Saved blog plans <span id="bp-count-plans" class="muted"></span></h2></div>
+      <div class="table-wrap">
+        <table class="ex-table">
+          <thead><tr><th scope="col">Month</th><th scope="col">Place</th><th scope="col">Funnel</th>
+            <th scope="col" class="num">Topics</th><th scope="col">Created</th>
+            <th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="bp-history"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <main class="wrap" id="replies-view" hidden>
@@ -781,7 +886,7 @@
         <label class="span-2">Keywords <span class="hint">(up to 5, comma-separated)</span>
           <input id="tr-keywords" type="text" maxlength="300" placeholder="Up to 5 keywords, comma separated" data-ph="{kws}" required>
         </label>
-        <label>Place
+        <label>Place <span class="hint">state or city</span>
           <select id="tr-state"><option value="">All India</option></select>
         </label>
         <label>Period
@@ -809,8 +914,8 @@
       </section>
       <div id="tr-related" class="insights"></div>
       <section class="card">
-        <h3>Interest by region</h3>
-        <p class="card-sub muted">States (for All India) or cities (for a state), one value per keyword.</p>
+        <h3 id="tr-regions-title">Interest by region</h3>
+        <p class="card-sub muted">States (for All India) or cities (for a state or city), one value per keyword.</p>
         <div id="tr-regions"></div>
       </section>
     </div>
@@ -888,6 +993,22 @@
           </div>
         </div>
         <div id="cp-strategy"></div>
+      </section>
+      <section id="cp-blogs" class="card blog-panel" hidden>
+        <div class="summary-head">
+          <div>
+            <h3>Blog articles</h3>
+            <p class="card-sub muted">Every blog slot written in full, in a natural human voice, following its brief and the NMC rules.
+              Read, fill the [PLACEHOLDERS] and get medical review before publishing.</p>
+            <p id="cp-blog-progress" class="blog-progress" aria-live="polite"></p>
+          </div>
+          <div class="summary-actions">
+            <button id="cp-blog-all" class="btn btn-primary" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN">Write all blogs</button>
+            <button id="cp-blog-stop" class="btn btn-ghost" type="button" hidden>Stop</button>
+            <button id="cp-blog-md" class="btn btn-ghost" type="button" disabled>Download all (.md)</button>
+            <button id="cp-blog-html" class="btn btn-ghost" type="button" disabled>Download all (.html)</button>
+          </div>
+        </div>
       </section>
       <section class="card">
         <h3>Calendar and deliverable briefs</h3>
@@ -1051,5 +1172,12 @@
       </section>
     </div>
   </main>
+
+  <footer class="app-footer">
+    <div class="wrap app-footer-inner">
+      <span>&copy; <span data-year>2026</span> SEO Connect. All rights reserved.</span>
+      <span class="app-footer-meta">SEO, content and keyword research</span>
+    </div>
+  </footer>
 </body>
 </html>

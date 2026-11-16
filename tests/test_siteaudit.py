@@ -57,14 +57,17 @@ def test_scores_and_findings():
     out = run()
     checks = {c["id"]: c for c in out["checks"]}
     assert out["site"] == "https://demo-ivf.example" and out["pages_crawled"] == 4  # home, thin, book, gone(404)
-    assert all(0 <= out["scores"][a]["score"] <= 100 for a in ("seo", "geo", "agent"))
+    assert all(0 <= out["scores"][a]["score"] <= 100 for a in ("seo", "geo", "aeo"))
     assert checks["status"]["status"] != "pass" and "https://demo-ivf.example/gone" in checks["status"]["urls"]
     assert checks["broken_links"]["urls"] == ["https://demo-ivf.example/gone"]
     assert "https://demo-ivf.example/thin" in checks["h1"]["urls"]
     assert checks["ai_search_access"]["status"] != "pass" and "PerplexityBot" in checks["ai_search_access"]["detail"]
-    assert checks["clinic_schema"]["status"] == "pass" and checks["actions"]["status"] == "pass"
-    assert "opening hours" in checks["clinic_fields"]["detail"] and "map coordinates" in checks["clinic_fields"]["detail"]
-    assert checks["tel"]["status"] == "pass" and checks["booking_path"]["status"] == "pass"
+    assert checks["clinic_schema"]["area"] == "aeo" and checks["aeo_questions"]["area"] == "aeo"
+    assert "opening hours" in checks["clinic_schema"]["detail"] and "map coordinates" in checks["clinic_schema"]["detail"]
+    # AEO: the booking page has no question headings; the home page answers its question in 5 words (too short)
+    assert checks["aeo_questions"]["urls"] == ["https://demo-ivf.example/book-appointment"]
+    assert checks["aeo_answer_first"]["status"] == "fail" and checks["aeo_faq_schema"]["status"] == "fail"
+    assert "aeo" in out["scores"] and "agent" not in out["scores"]
     assert checks["llms_txt"]["status"] == "fail" and checks["sitemap"]["status"] == "pass"
     assert checks["cwv"]["status"] == "na"  # no PageSpeed key: skipped, not failed
     perplexity = next(b for b in out["bots"] if b["agent"] == "PerplexityBot")
@@ -118,3 +121,14 @@ def test_social_profiles_skip_share_buttons_and_posts():
             "https://www.linkedin.com/company/indira-ivf/"]
     assert _profiles(urls) == ["https://www.facebook.com/IndiraIVF", "https://www.instagram.com/indiraivf",
                                "https://www.linkedin.com/company/indira-ivf", "https://www.youtube.com/@IndiraIVF"]
+
+
+def test_aeo_reads_questions_and_answer_length():
+    from seo_connect.siteaudit import Fetched, parse_page
+    answer = " ".join(["IVF usually takes four to six weeks from the first injection to the pregnancy test."] * 3)
+    html = (f"<html><body><main><h2>What is the IVF process</h2><p>{answer}</p>"
+            "<h3>Is IVF painful?</h3><p>Not much.</p><ol><li>Tests</li><li>Stimulation</li></ol></main></body></html>")
+    page = parse_page(Fetched(url="https://x.example/", final_url="https://x.example/", status=200, text=html,
+                              headers={}, seconds=0.1, redirects=0), "x.example")
+    assert page["question_headings"] == 2  # "What is ..." counts without a question mark
+    assert page["concise_answers"] == 1 and page["lists_tables"] == 1

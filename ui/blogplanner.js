@@ -1,0 +1,297 @@
+// Campaigns > Blog planner: runs the research (market, searches, Trends, social listening), plans 30 days of blog
+// topics across the patient funnel (TOFU / MOFU / BOFU), saves the plan per project and exports it as a Claude
+// skill file that writes each blog in a human voice, in English and a local language, within the NMC rules.
+// Topic and research text is model / web output: inserted as text only.
+
+import { $, el } from "./common.js";
+import { api, can, show } from "./auth.js";
+import { confirmDialog } from "./dialog.js";
+import { studioKeywords } from "./keywords.js";
+import { socialInsights } from "./campaign.js";
+
+const FUNNEL = {
+  TOFU: { label: "TOFU · Awareness", goal: "Attract: symptoms, causes, tests, when to get checked." },
+  MOFU: { label: "MOFU · Consideration", goal: "Build trust: choosing a centre, costs explained, options compared, questions to ask." },
+  BOFU: { label: "BOFU · Conversion", goal: "Convert: first consultation, documents, counselling, estimates, how to book." },
+};
+const bp = { plan: null, history: [], open: new Set() };
+
+export function initBlogPlanner() {
+  const next = new Date();
+  next.setMonth(next.getMonth() + 1);
+  $("bp-month").value = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}`;
+  $("bp-form").addEventListener("submit", (e) => { e.preventDefault(); void createPlan(); });
+  for (const id of ["bp-tofu", "bp-mofu", "bp-bofu", "bp-count"]) $(id).addEventListener("input", renderSplit);
+  $("bp-count").addEventListener("change", renderSplit);
+  $("bp-skill").addEventListener("click", () => bp.plan && downloadSkill(bp.plan.id));
+  $("bp-skill-copy").addEventListener("click", copySkill);
+  renderSplit();
+}
+
+function ago(iso) {
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (!Number.isFinite(mins)) return "";
+  if (mins < 60) return mins <= 1 ? "just now" : `${mins} minutes ago`;
+  const hours = Math.round(mins / 60);
+  return hours < 24 ? `${hours} hour${hours === 1 ? "" : "s"} ago` : `${Math.round(hours / 24)} days ago`;
+}
+
+/** What the last Keyword research and Social listening runs (saved in this browser, per project) can add. */
+function renderSources() {
+  const kw = studioKeywords();
+  $("bp-src-kw").disabled = !kw;
+  $("bp-src-kw").checked = Boolean(kw) && $("bp-src-kw").checked;
+  $("bp-src-kw-hint").textContent = kw
+    ? `${kw.keywords.length} keywords for “${kw.seed}”${kw.region ? ` in ${kw.region}` : ""}, ${ago(kw.run_at)}`
+    : "No run yet for this project. Run one on Keyword research to add it.";
+  const s = socialInsights();
+  $("bp-src-social").disabled = !s;
+  $("bp-src-social").checked = Boolean(s) && $("bp-src-social").checked;
+  $("bp-src-social-hint").textContent = s
+    ? `“${s.query}” run, ${ago(s.run_at)} · ${s.open_queries.length} questions, ${s.pain_points.length} pain points (added to the fresh run)`
+    : "None saved for this project. The fresh run above still happens.";
+}
+
+export async function showBlogPlanner() {
+  renderSources();
+  try {
+    bp.history = (await api("/api/blog-plans")).items;
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+    return;
+  }
+  renderHistory();
+  if (bp.plan && !bp.history.some((h) => h.id === bp.plan.id)) { bp.plan = null; $("bp-plan").hidden = true; } // other project
+}
+
+function mix() {
+  const v = (id) => Math.max(0, Math.min(100, Number($(id).value) || 0));
+  return { TOFU: v("bp-tofu"), MOFU: v("bp-mofu"), BOFU: v("bp-bofu") };
+}
+
+/** How many blogs each stage gets (same rounding as the server). */
+function quotas(count, m) {
+  const total = Object.values(m).reduce((a, b) => a + b, 0) || 100;
+  const raw = Object.fromEntries(Object.entries(m).map(([f, v]) => [f, (count * v) / total]));
+  const out = Object.fromEntries(Object.entries(raw).map(([f, v]) => [f, Math.floor(v)]));
+  const left = count - Object.values(out).reduce((a, b) => a + b, 0);
+  Object.keys(raw).sort((a, b) => (raw[b] - out[b]) - (raw[a] - out[a])).slice(0, left).forEach((f) => { out[f] += 1; });
+  return out;
+}
+
+function renderSplit() {
+  const m = mix();
+  const sum = m.TOFU + m.MOFU + m.BOFU;
+  const q = quotas(Number($("bp-count").value), m);
+  $("bp-split").textContent = sum
+    ? `${q.TOFU} TOFU · ${q.MOFU} MOFU · ${q.BOFU} BOFU blogs${sum !== 100 ? ` (percentages add up to ${sum}; they're scaled to 100)` : ""}`
+    : "Give at least one stage a percentage.";
+}
+
+// ---------------------------------------------------------------- plan
+
+async function createPlan() {
+  const m = mix();
+  if (!(m.TOFU + m.MOFU + m.BOFU)) { show($("bp-msg"), "Give at least one funnel stage a percentage.", true); return; }
+  const place = $("bp-place").value.trim();
+  if (place && !/^[A-Za-z][A-Za-z0-9 .&'-]*$/.test(place)) { show($("bp-msg"), "Place can only contain letters, numbers, spaces and . & ' -", true); return; }
+  show($("bp-msg"), "");
+  $("bp-run").disabled = true;
+  $("bp-progress").hidden = false;
+  const social = $("bp-src-social").checked ? socialInsights() : null;
+  try {
+    const plan = await api("/api/blog-plans", "POST", {
+      month: $("bp-month").value, place: place || null, count: Number($("bp-count").value), mix: m,
+      languages: ["en", $("bp-lang").value].filter(Boolean),
+      seeds: $("bp-seeds").value.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 5),
+      keywords: $("bp-src-kw").checked ? (studioKeywords()?.keywords || []).slice(0, 300).map((k) => ({
+        keyword: k.keyword, label: k.label || "", intent: k.intent || "", group: k.group || "", brand: k.brand || null,
+        position: Number.isFinite(k.position) ? k.position : 99 })) : [],
+      social: social ? { query: social.query, run_at: social.run_at, sentiment: social.sentiment,
+        open_queries: social.open_queries.slice(0, 60), pain_points: social.pain_points.slice(0, 20),
+        trending_topics: social.trending_topics.slice(0, 20) } : null,
+      use_trends: $("bp-src-trends").checked,
+    });
+    openPlan(plan);
+    await showBlogPlanner();
+    show($("bp-msg"), `Planned ${plan.items.length} new topics. None repeats an earlier plan. Download the Claude skill to write them.`);
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  } finally {
+    $("bp-run").disabled = !can("CAMPAIGNS_BLOGS_RUN");
+    $("bp-progress").hidden = true;
+  }
+}
+
+function openPlan(plan) {
+  bp.plan = plan;
+  bp.open = new Set();
+  $("bp-plan").hidden = false;
+  renderPlan();
+  $("bp-plan").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+const monthName = (m) => new Date(`${m}-01T00:00:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+const fmtDate = (d) => new Date(`${d}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+const LANGS = { en: "English", bn: "Bengali", hi: "Hindi", mr: "Marathi", gu: "Gujarati", ta: "Tamil", te: "Telugu",
+  kn: "Kannada", or: "Odia", as: "Assamese", pa: "Punjabi", ml: "Malayalam" };
+
+function sourcesLine(p) {
+  const s = p.sources || {};
+  return [s.market ? `market research (${s.market_events || 0} local events)` : "no market research",
+    `${s.searches ?? p.searches_used ?? 0} live searches`,
+    s.keyword_research ? `${s.keyword_research} Keyword research keywords` : "",
+    s.trends ? `Google Trends for ${s.trends} keywords` : `no Google Trends${s.trends_note ? ` (${s.trends_note})` : ""}`,
+    s.social_run ? `social listening “${s.social_run}” (${s.social_questions} questions, ${s.social_pain_points} worries)` : "no social listening",
+  ].filter(Boolean).join(", ");
+}
+
+function renderPlan() {
+  const p = bp.plan;
+  if (!p) return;
+  const langs = (p.languages || ["en"]).map((l) => LANGS[l] || l).join(" + ");
+  $("bp-title").textContent = `${monthName(p.month)} · ${p.place || "India"} · ${langs}`;
+  $("bp-sub").textContent = `${p.items.length} topics · built from ${sourcesLine(p)} · planned ${new Date(p.created_at).toLocaleDateString()}${p.created_by ? ` by ${p.created_by}` : ""}`;
+  renderResearch(p.research || {});
+  $("bp-funnels").replaceChildren(...Object.keys(FUNNEL).map((f) => {
+    const mine = p.items.filter((i) => i.funnel === f);
+    return el("section", { class: `bp-funnel fg-${f.toLowerCase()}` },
+      el("div", { class: "bp-funnel-head" }, el("h3", {}, FUNNEL[f].label, el("span", { class: "bp-count" }, mine.length)),
+        el("p", { class: "muted small" }, FUNNEL[f].goal)),
+      mine.length ? el("ol", { class: "bp-topics" }, ...mine.map(topicRow)) : el("p", { class: "muted small bp-none" }, "No topics in this stage."));
+  }));
+}
+
+/** The research the plan was built from, in brief (the skill file carries all of it). */
+function renderResearch(r) {
+  const market = r.market?.brief || {};
+  const social = r.social || {};
+  const blocks = [];
+  const events = (market.events || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  if (events.length) {
+    blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Local dates and events"),
+      el("ul", {}, ...events.slice(0, 8).map((e) => el("li", {}, el("b", {}, `${e.date} `), e.name, e.verify ? el("span", { class: "muted small" }, " (verify date)") : "")))));
+  }
+  const qs = (social.open_questions || []).slice(0, 8);
+  if (qs.length) blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "What people ask online"), el("ul", {}, ...qs.map((q) => el("li", {}, q)))));
+  const worries = (social.pain_points || []).slice(0, 5);
+  if (worries.length) blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Worries people voice"), el("ul", {}, ...worries.map((w) => el("li", {}, w.slice(0, 160))))));
+  const lang = market.languages;
+  if (lang?.primary || market.sensitivities?.length) {
+    blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Language and care"),
+      lang?.primary ? el("p", { class: "small" }, el("b", {}, "Language: "), lang.primary, lang.tone_notes ? ` · ${lang.tone_notes}` : "") : "",
+      market.sensitivities?.length ? el("ul", {}, ...market.sensitivities.slice(0, 4).map((s) => el("li", {}, s))) : ""));
+  }
+  $("bp-research").replaceChildren(...(blocks.length ? [el("h3", { class: "bp-r-title" }, "Research summary"), el("div", { class: "bp-r-grid" }, ...blocks)] : []));
+}
+
+function topicRow(item) {
+  const open = bp.open.has(item.id);
+  const toggle = () => { open ? bp.open.delete(item.id) : bp.open.add(item.id); renderPlan(); };
+  const bf = item.built_from || {};
+  const why = [bf.keyword && `search “${bf.keyword}”`, bf.trend && `trend: ${bf.trend}`, bf.social && `social: ${bf.social}`].filter(Boolean).join(" · ");
+  return el("li", { class: `bp-topic${open ? " is-open" : ""}` },
+    el("div", { class: "bp-topic-row" },
+      el("span", { class: "bp-date" }, fmtDate(item.date)),
+      el("div", { class: "bp-topic-main" },
+        el("button", { type: "button", class: "bp-topic-title", "aria-expanded": String(open), onclick: toggle }, item.title),
+        item.local_title ? el("span", { class: "bp-local-title" }, item.local_title) : "",
+        el("span", { class: "muted small" }, `Keyword: ${item.target_keyword}`)),
+      el("div", { class: "row-actions" }, ...[
+        el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: toggle }, open ? "Hide" : "Details"),
+        can("CAMPAIGNS_BLOGS_DELETE") ? el("button", { type: "button", class: "btn btn-ghost btn-sm icon-only danger", title: "Remove topic",
+          "aria-label": `Remove ${item.title}`, onclick: () => removeTopic(item) }, "✕") : null,
+      ].filter(Boolean))),
+    open ? el("div", { class: "bp-topic-body" },
+      item.angle ? el("p", { class: "small" }, el("strong", {}, "Angle: "), item.angle) : "",
+      item.outline?.length ? el("div", { class: "small" }, el("strong", {}, "Questions it answers:"), el("ul", {}, ...item.outline.map((o) => el("li", {}, o)))) : "",
+      item.cta ? el("p", { class: "small" }, el("strong", {}, "Closing line allowed: "), item.cta) : "",
+      why ? el("p", { class: "small muted" }, el("strong", {}, "Built from: "), why) : "") : "");
+}
+
+async function removeTopic(item) {
+  if (!await confirmDialog({ title: "Remove this topic?", message: `“${item.title}” will be removed from the plan and the skill file.`,
+    confirmText: "Remove topic", danger: true })) return;
+  try {
+    await api(`/api/blog-plans/${bp.plan.id}/items/${item.id}`, "DELETE");
+    bp.plan.items = bp.plan.items.filter((i) => i.id !== item.id);
+    renderPlan();
+    void showBlogPlanner();
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  }
+}
+
+// ---------------------------------------------------------------- the Claude skill file
+
+async function fetchSkill(id) {
+  const res = await fetch(`/api/blog-plans/${id}/skill`);
+  if (!res.ok) throw new Error(`Couldn't build the skill file (HTTP ${res.status}).`);
+  const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1] || "blog-plan-SKILL.md";
+  return { name, text: await res.text() };
+}
+
+async function downloadSkill(id) {
+  try {
+    const { name, text } = await fetchSkill(id);
+    const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+    const a = el("a", { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  }
+}
+
+async function copySkill() {
+  if (!bp.plan) return;
+  try {
+    const { text } = await fetchSkill(bp.plan.id);
+    await navigator.clipboard.writeText(text);
+    $("bp-skill-copy").textContent = "Copied";
+    setTimeout(() => { $("bp-skill-copy").textContent = "Copy skill"; }, 1500);
+  } catch (error) {
+    show($("bp-msg"), error.message || "Couldn't copy. Use Download instead.", true);
+  }
+}
+
+// ---------------------------------------------------------------- saved plans
+
+function renderHistory() {
+  $("bp-count-plans").textContent = bp.history.length ? `(${bp.history.length})` : "";
+  $("bp-history").replaceChildren(...(bp.history.length ? bp.history.map((h) => el("tr", {},
+    el("td", {}, el("button", { type: "button", class: "linkish", onclick: () => loadPlan(h.id) }, monthName(h.month))),
+    el("td", {}, h.place || "India"),
+    el("td", {}, el("span", { class: "funnel-mini" },
+      ...["TOFU", "MOFU", "BOFU"].map((f) => el("span", { class: `fm fg-${f.toLowerCase()}`, title: FUNNEL[f].label }, `${f} ${h.funnel?.[f] ?? 0}`)))),
+    el("td", { class: "num" }, h.topics),
+    el("td", {}, `${new Date(h.created_at).toLocaleDateString()}${h.created_by ? ` · ${h.created_by}` : ""}`),
+    el("td", {}, el("div", { class: "row-actions" }, ...[
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => loadPlan(h.id) }, "Open"),
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => downloadSkill(h.id) }, "Skill .md"),
+      can("CAMPAIGNS_BLOGS_DELETE") ? el("button", { type: "button", class: "btn btn-ghost btn-sm danger", onclick: () => deletePlan(h) }, "Delete") : null,
+    ].filter(Boolean))))) : [el("tr", {}, el("td", { colspan: "6", class: "muted center empty-row" }, "No blog plans yet. Research and plan your first month above."))]));
+}
+
+async function loadPlan(id) {
+  try {
+    openPlan(await api(`/api/blog-plans/${id}`));
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  }
+}
+
+async function deletePlan(h) {
+  if (!await confirmDialog({ title: `Delete the ${monthName(h.month)} plan?`,
+    message: `${h.topics} topics and their research will be deleted. Their topics can then be planned again.`,
+    confirmText: "Delete plan", danger: true })) return;
+  try {
+    await api(`/api/blog-plans/${h.id}`, "DELETE");
+    if (bp.plan?.id === h.id) { bp.plan = null; $("bp-plan").hidden = true; }
+    await showBlogPlanner();
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  }
+}

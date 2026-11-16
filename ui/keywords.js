@@ -2,6 +2,8 @@
 // All keyword text comes from Google autocomplete (external), so it is only inserted as text.
 
 import { $, describeError, download, el, pkey, slug, toCsv } from "./common.js";
+import { articleView, downloadArticles, requestBlog } from "./blogs.js";
+import { can } from "./auth.js";
 
 const CHANNELS = [
   { id: "blog", label: "Website blog", short: "Blog", perWeek: 3 },
@@ -78,6 +80,11 @@ export function initKeywords({ onScan }) {
   $("kw-csv").addEventListener("click", exportCsv);
   $("item-copy").addEventListener("click", copyBrief);
   $("item-gen").addEventListener("click", generateBrief);
+  $("item-blog").addEventListener("click", () => st.openItem && writeItemBlog(st.openItem, Boolean(st.openItem.blogArticle)));
+  $("cal-blog-all").addEventListener("click", writeAllCalendarBlogs);
+  $("cal-blog-stop").addEventListener("click", () => { st.blogRun?.abort(); });
+  $("cal-blog-md").addEventListener("click", () => downloadCalendarBlogs("md"));
+  $("cal-blog-html").addEventListener("click", () => downloadCalendarBlogs("html"));
   $("item-dialog").addEventListener("close", () => { st.scriptAbort?.abort(); });
   $("item-scan").addEventListener("click", () => {
     $("item-dialog").close();
@@ -99,21 +106,23 @@ export function startPlan({ keyword, country, region }) {
 /** Fill the shared <datalist>: every state, every city (labelled with its state) and the areas
  *  inside big cities ("Dwarka Delhi", labelled "Area in Delhi"). Falls back to the short list. */
 async function loadRegionList() {
-  const opt = (value, label) => el("option", { value, label });
+  const opt = (value, label, popular = false) => el("option", { value, label, "data-popular": popular ? "1" : null });
   let options = [...POPULAR_REGIONS, ...MORE_CITIES, ...STATES].map((r) => opt(r, ""));
   try {
     const res = await fetch("/static/regions.json");
     if (res.ok) {
       const data = await res.json();
       const seen = new Set();
-      const add = (value, label) => {
+      const add = (value, label, popular = false) => {
         const key = value.toLowerCase();
         if (seen.has(key) || !REGION_OK.test(value)) return null;
         seen.add(key);
-        return opt(value, label);
+        return opt(value, label, popular);
       };
+      const stateOf = {};  // popular cities show their state, like every other city
+      for (const [state, cities] of Object.entries(data.cities)) for (const c of cities) stateOf[c.toLowerCase()] ||= state;
       options = [
-        ...POPULAR_REGIONS.map((r) => add(r, "Popular")),
+        ...POPULAR_REGIONS.map((r) => add(r, stateOf[r.toLowerCase()] || (r === "Delhi NCR" ? "Delhi and nearby" : "Popular"), true)),
         ...Object.entries(data.cities).flatMap(([state, cities]) => cities.map((c) => add(c, state))),
         ...data.states.map((s) => add(s, "State / UT")),
         ...Object.entries(data.areas).flatMap(([city, areas]) =>
@@ -421,6 +430,7 @@ function renderCalendar() {
   }
   $("calendar").replaceChildren(grid);
   renderRegionSummary(plan);
+  calendarBlogsBar();
 }
 
 function renderRegionSummary(plan) {
@@ -455,6 +465,7 @@ function calendarCard(item) {
     el("div", { class: "cal-card-top" }, el("span", { class: "ch-tag" }, c.short), el("span", {}, item.format)),
     el("div", { class: "cal-kw" }, item.keyword),
     cardBadges(item),
+    item.blogArticle ? el("span", { class: "badge b-blog" }, "\u2713 Blog written") : item.blogBusy ? el("span", { class: "badge" }, "Writing blog\u2026") : "",
     el("div", { class: "cal-card-foot" },
       el("span", { class: `intent-tag ${item.intent}` }, item.intent),
       el("span", { class: "pop", title: `Popularity ${item.popularity} of 2 (autocomplete rank)` }, pop)));
@@ -507,9 +518,17 @@ function openItem(item) {
         el("p", { class: "nmc-warn" }, "The keyword invites a prohibited claim, so the title above is a compliant angle. Target the keyword for SEO; never repeat the claim."),
         el("ul", {}, ...item.nmc.flags.map((f) => el("li", {}, `"${f.match}": ${f.issue} (Cl. ${f.clause})`))))) : []));
   $("item-dialog").classList.remove("wide");
+  const blogBtn = $("item-blog");
+  blogBtn.hidden = item.channel !== "blog" || item.kind === "event";
+  blogBtn.disabled = Boolean(item.blogBusy) || !can("CAMPAIGNS_PLANNER_RUN");
+  blogBtn.textContent = item.blogBusy ? "Writing blog\u2026" : item.blogArticle ? "Rewrite blog" : "Write full blog";
   const gen = $("item-gen");
   gen.disabled = false;
-  if (item.brief) {
+  if (item.blogArticle) {
+    $("item-script").replaceChildren(...articleView(item.blogArticle));
+    $("item-dialog").classList.add("wide");
+    gen.textContent = item.brief ? "Regenerate brief" : "Generate brief";
+  } else if (item.brief) {
     renderBrief(item.brief);
     $("item-dialog").classList.add("wide");
     gen.textContent = "Regenerate brief";
@@ -518,6 +537,89 @@ function openItem(item) {
     gen.textContent = "Generate brief";
   }
   $("item-dialog").showModal();
+}
+
+// ---------------------------------------------------------------- full blog articles (blog cards)
+
+function blogSlot(item) {
+  const c = item.brief?.content;
+  return {
+    date: item.date, format: item.format, title: item.title, target_keyword: item.keyword,
+    search_term: item.search_term || item.keyword, theme: item.topic, intent: item.intent, funnel: item.funnel,
+    local: Boolean(item.local),
+    deliverable: c ? { objective: c.objective, key_messages: c.key_messages, questions_to_answer: c.questions_to_answer,
+      outline: (c.outline || []).map((o) => `${o.part}: ${(o.points || []).join("; ")}`), must_include: c.must_include,
+      avoid: c.avoid, allowed_cta: c.allowed_cta } : null,
+  };
+}
+
+const blogContext = () => ({ month: st.data.plan.month, territory: st.data.plan.region || "India" });
+
+async function writeItemBlog(item, refresh = false, signal = undefined) {
+  item.blogBusy = true;
+  item.blogError = "";
+  if (st.openItem === item) {
+    $("item-blog").disabled = true;
+    $("item-blog").textContent = "Writing blog\u2026";
+    $("item-dialog").classList.add("wide");
+    $("item-script").replaceChildren(el("p", { class: "muted" },
+      "Writing the full article in a natural, human voice, then checking it for AI-sounding phrases and NMC claims. Usually 1\u20133 minutes."));
+  }
+  renderCalendar();
+  try {
+    item.blogArticle = await requestBlog(blogSlot(item), blogContext(), signal, refresh);
+  } catch (err) {
+    if (err.name !== "AbortError") item.blogError = err.message;
+  }
+  item.blogBusy = false;
+  renderCalendar();
+  if (st.openItem === item && $("item-dialog").open) {
+    if (item.blogArticle) $("item-script").replaceChildren(...articleView(item.blogArticle, () => writeItemBlog(item, true)));
+    else if (item.blogError) $("item-script").replaceChildren(el("p", { class: "nmc-warn" }, `Couldn't write this blog: ${item.blogError}`));
+    $("item-blog").disabled = false;
+    $("item-blog").textContent = item.blogArticle ? "Rewrite blog" : "Write full blog";
+  }
+}
+
+function calendarBlogItems() {
+  return (st.data?.plan?.items || []).filter((i) => i.channel === "blog" && i.kind !== "event");
+}
+
+function calendarBlogsBar() {
+  const items = calendarBlogItems();
+  $("cal-blogs").hidden = !items.length;
+  if (!items.length) return;
+  const done = items.filter((i) => i.blogArticle).length;
+  const busy = items.filter((i) => i.blogBusy).length;
+  const failed = items.filter((i) => i.blogError && !i.blogArticle).length;
+  const words = items.reduce((n, i) => n + (i.blogArticle?.word_count || 0), 0);
+  $("cal-blog-progress").textContent = [`${done} of ${items.length} written`, busy ? `${busy} being written` : "",
+    failed ? `${failed} failed` : "", words ? `${words.toLocaleString()} words` : ""].filter(Boolean).join(" \u00b7 ");
+  const running = Boolean(st.blogRun);
+  $("cal-blog-all").hidden = running;
+  $("cal-blog-all").disabled = done === items.length || !can("CAMPAIGNS_PLANNER_RUN");
+  $("cal-blog-all").textContent = done === items.length ? "All blogs written" : done ? "Write the rest" : "Write all blogs";
+  $("cal-blog-stop").hidden = !running;
+  $("cal-blog-md").disabled = $("cal-blog-html").disabled = !done;
+}
+
+async function writeAllCalendarBlogs() {
+  if (st.blogRun) return;
+  const ctrl = new AbortController();
+  st.blogRun = ctrl;
+  const queue = calendarBlogItems().filter((i) => !i.blogArticle && !i.blogBusy);
+  const worker = async () => {
+    while (!ctrl.signal.aborted && queue.length) await writeItemBlog(queue.shift(), false, ctrl.signal);
+  };
+  calendarBlogsBar();
+  await Promise.all([worker(), worker()]); // two at a time
+  st.blogRun = null;
+  calendarBlogsBar();
+}
+
+function downloadCalendarBlogs(kind) {
+  const articles = calendarBlogItems().filter((i) => i.blogArticle).sort((a, b) => a.date.localeCompare(b.date)).map((i) => i.blogArticle);
+  downloadArticles(articles, `blogs-${slug(st.data.plan.region || "india")}-${st.data.plan.month}`, kind);
 }
 
 // ---------------------------------------------------------------- deliverable brief

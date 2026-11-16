@@ -9,7 +9,9 @@ import { initTrends } from "./trends.js";
 import { addToReplyQueue, initReplies, showReplies } from "./replies.js";
 import { bootAuth, canView, firstAllowedHash, showAccount, showUsers } from "./auth.js";
 import { initAdmin, showProjects, showRoles } from "./admin.js";
+import { initBlogPlanner, showBlogPlanner } from "./blogplanner.js";
 import { initSelects } from "./select.js";
+import { initPlaceCombos } from "./combo.js";
 import { enhanceDialogs } from "./dialog.js";
 import { initAudit, showAudit, showSchema } from "./audit.js";
 
@@ -654,8 +656,8 @@ const RESULT_COLUMNS = ["timestamp", "platform", "record_type", "title", "conten
 // ---------------------------------------------------------------- tabs
 
 function showView() {
-  const views = ["explore", "keywords", "scan", "trends", "campaign", "replies", "account", "users", "audit", "schema", "roles", "projects"];
-  const view = { "#keywords": "keywords", "#scan": "scan", "#trends": "trends", "#campaign": "campaign",
+  const views = ["explore", "keywords", "blogs", "scan", "trends", "campaign", "replies", "account", "users", "audit", "schema", "roles", "projects"];
+  const view = { "#keywords": "keywords", "#blogs": "blogs", "#scan": "scan", "#trends": "trends", "#campaign": "campaign",
     "#replies": "replies", "#account": "account", "#users": "users", "#audit": "audit", "#schema": "schema",
     "#roles": "roles", "#projects": "projects" }[location.hash.split("?")[0]] || "explore";
   if (!canView(view)) { // a page this role can't open (old bookmark, link from someone else): go to one it can
@@ -670,6 +672,7 @@ function showView() {
   if (view === "schema") showSchema();
   if (view === "roles") showRoles();
   if (view === "projects") showProjects();
+  if (view === "blogs") showBlogPlanner();
   for (const v of views) $(`${v}-view`).hidden = v !== view;
   if (view === "explore" && !routeExplore(location.hash)) {
     history.replaceState(null, "", "#searches");
@@ -700,6 +703,7 @@ function init() {
   initReplies();
   initAudit();
   initAdmin();
+  initBlogPlanner();
   $("oq-csv").addEventListener("click", exportOpenQueries);
   window.addEventListener("hashchange", showView);
   showView();
@@ -737,5 +741,13 @@ function init() {
 }
 
 enhanceDialogs(); // close button + shared look for every page dialog
+for (const y of document.querySelectorAll("[data-year]")) y.textContent = String(new Date().getFullYear()); // footer copyright
+{ // soft shadow under the fixed header once the page has scrolled
+  const bar = document.querySelector(".appbar");
+  const onScroll = () => bar?.classList.toggle("is-scrolled", window.scrollY > 4);
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+}
+initPlaceCombos(); // themed place suggestions instead of the browser's datalist
 initSelects(); // themed dropdowns for every <select>, including ones added later
 bootAuth(init); // the tools start only once someone is signed in
