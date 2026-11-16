@@ -1,7 +1,7 @@
 // SEO planner tab: keyword research → topic wheel → channel-wise monthly calendar.
 // All keyword text comes from Google autocomplete (external), so it is only inserted as text.
 
-import { $, describeError, download, el, slug, toCsv } from "./common.js";
+import { $, describeError, download, el, pkey, slug, toCsv } from "./common.js";
 
 const CHANNELS = [
   { id: "blog", label: "Website blog", short: "Blog", perWeek: 3 },
@@ -30,7 +30,7 @@ const MORE_CITIES = ["Surat", "Nagpur", "Kanpur", "Visakhapatnam", "Vadodara", "
   "Navi Mumbai", "Amritsar", "Jammu", "Srinagar", "Siliguri", "Vijayawada", "Thiruvananthapuram", "Mangaluru",
   "Aurangabad", "Rajkot", "Gwalior", "Jabalpur", "Prayagraj", "Meerut", "Bareilly", "Gorakhpur", "Hubballi"];
 const REGION_OK = /^[A-Za-z][A-Za-z0-9 .&'-]*$/;
-const PREFS_KEY = "market-scraper:planner";
+const PREFS_KEY = "seo-connect:planner";
 const SVG = "http://www.w3.org/2000/svg";
 
 const st = {
@@ -125,12 +125,12 @@ async function loadRegionList() {
 }
 
 function loadPrefs() {
-  try { return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"); } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem(pkey(PREFS_KEY)) || "{}"); } catch { return {}; }
 }
 
 function savePrefs() {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({
+    localStorage.setItem(pkey(PREFS_KEY), JSON.stringify({
       country: $("kw-country").value, language: $("kw-language").value, cadence: readCadence(),
     }));
   } catch { /* storage unavailable */ }
@@ -280,7 +280,7 @@ function setBusy(busy, keyword = "", region = null) {
 
 // ---------------------------------------------------------------- shared with the Campaign planner
 
-const STUDIO_KEY = "market-scraper:studio-keywords";
+const STUDIO_KEY = "seo-connect:studio-keywords";
 const STUDIO_MAX = 300;
 let lastStudio = null;
 
@@ -297,14 +297,14 @@ function saveStudioKeywords(research) {
       brand: k.brand === "own" ? "own" : null, position: Math.min(Math.max(Number(k.position) || 99, 0), 999),
     })),
   };
-  try { localStorage.setItem(STUDIO_KEY, JSON.stringify(lastStudio)); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(pkey(STUDIO_KEY), JSON.stringify(lastStudio)); } catch { /* storage unavailable */ }
 }
 
-/** Latest Keyword Studio results ({seed, region, run_at, keywords}) or null. */
+/** Latest Keyword research results ({seed, region, run_at, keywords}) or null. */
 export function studioKeywords() {
   if (lastStudio) return lastStudio;
   try {
-    const saved = JSON.parse(localStorage.getItem(STUDIO_KEY) || "null");
+    const saved = JSON.parse(localStorage.getItem(pkey(STUDIO_KEY)) || "null");
     return Array.isArray(saved?.keywords) && saved.keywords.length ? saved : null;
   } catch { return null; }
 }

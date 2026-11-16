@@ -2,13 +2,17 @@
 // Every value shown here is scraped or user/model text: inserted with textContent only (el()).
 
 import { $, describeError, dot, el, label, link } from "./common.js";
+import { confirmDialog, promptDialog } from "./dialog.js";
+import { can, currentProject, currentUser } from "./auth.js";
 
-const REVIEWER_KEY = "market-scraper:reviewer";
-const STATUS_LABEL = { draft: "Draft", approved: "Approved", posting: "Posting…", posted: "Posted", failed: "Failed" };
+const REVIEWER_KEY = "seo-connect:reviewer";
+const STATUS_LABEL = { draft: "Draft", approved: "Ready to post", posting: "Posting…", posted: "Posted", failed: "Post failed" };
+const MAX_CHARS = 3000;
 const st = { data: null, filter: "open", busy: new Set() };
 
 export function initReplies() {
   $("rq-refresh").addEventListener("click", load);
+  $("rq-setup-toggle").addEventListener("click", () => toggleSetup());
   const reviewer = $("rq-reviewer");
   try { reviewer.value = localStorage.getItem(REVIEWER_KEY) || ""; } catch { /* storage blocked */ }
   reviewer.addEventListener("change", () => {
@@ -19,7 +23,17 @@ export function initReplies() {
   }
 }
 
-export function showReplies() { load(); }
+function toggleSetup(open) {
+  const panel = $("rq-setup-panel");
+  const show = open ?? panel.hidden;
+  panel.hidden = !show;
+  $("rq-setup-toggle").setAttribute("aria-expanded", String(show));
+}
+
+export function showReplies() {
+  if (!currentUser() && !$("rq-reviewer").value.trim()) toggleSetup(true); // login off: the reviewer name lives there
+  load();
+}
 
 /** From an open query: add it to the queue (with any answers we have as context) and open the queue. */
 export async function addToReplyQueue(q, reply = null) {
@@ -35,7 +49,8 @@ export async function addToReplyQueue(q, reply = null) {
   location.hash = "#replies";
 }
 
-function reviewer() { return $("rq-reviewer").value.trim(); }
+// Signed in, the server records the account's name; the typed field only exists with login turned off.
+function reviewer() { return currentUser()?.name || $("rq-reviewer").value.trim(); }
 
 function note(message, isError = false) {
   const box = $("rq-notice");
@@ -87,27 +102,64 @@ async function load() {
   }
 }
 
+// ---------------------------------------------------------------- posting setup panel
+
+const connectUrl = () => `/api/youtube/connect?project=${encodeURIComponent(currentProject()?.id || "")}`;
+
 function youtubeRow() {
   const yt = st.youtube;
   if (!yt) return null;
   let body;
   if (yt.connected) {
-    const who = yt.email ? `Connected: ${yt.email}` : "Connected";
-    const since = yt.connected_at ? ` · since ${String(yt.connected_at).slice(0, 10)}` : "";
+    const who = yt.email ? `Connected as ${yt.email}` : "Connected";
+    const since = yt.connected_at ? ` since ${String(yt.connected_at).slice(0, 10)}` : "";
     const disconnect = yt.source === "app" ? el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: async () => {
-      if (!confirm("Disconnect this YouTube account? Replies can't be posted to YouTube until one is connected again.")) return;
+      if (!await confirmDialog({ title: "Disconnect YouTube?", message: "Replies can't be posted to YouTube from this project until an account is connected again.",
+        confirmText: "Disconnect", danger: true })) return;
       try { await api("/api/youtube/account", "DELETE"); await load(); } catch (err) { note(err.message, true); }
-    } }, "Disconnect") : el("span", { class: "muted hint" }, "(set in .env)");
-    body = [el("span", {}, who + since), disconnect,
-      el("a", { class: "btn btn-ghost btn-sm", href: "/api/youtube/connect" }, "Switch account")];
+    } }, "Disconnect") : el("span", { class: "muted small" }, "(set in .env)");
+    body = [el("span", { class: "rq-yt-state" }, who + since), can("USERS_PROJECTS_UPDATE") ? el("span", { class: "rq-yt-actions" }, disconnect,
+      el("a", { class: "btn btn-ghost btn-sm", href: connectUrl() }, "Switch account")) : null];
   } else if (!yt.client_configured) {
-    body = [el("span", { class: "muted hint" }, "Not available: set YOUTUBE_OAUTH_CLIENT_ID / _SECRET in .env first.")];
+    body = [el("span", { class: "muted small" }, "Not available until the YouTube sign-in is set up on the server.")];
   } else {
-    body = [el("a", { class: "btn btn-primary btn-sm", href: "/api/youtube/connect" }, "Connect YouTube account"),
-      el("span", { class: "muted hint" }, "Sign in with the Google account that owns or manages the channel.")];
+    body = can("USERS_PROJECTS_UPDATE")
+      ? [el("span", { class: "muted small" }, "Sign in with the Google account that owns the channel."),
+        el("a", { class: "btn btn-primary btn-sm", href: connectUrl() }, "Connect YouTube")]
+      : [el("span", { class: "muted small" }, "Not connected for this project. Ask an admin to connect it.")];
   }
-  return el("div", { class: "rq-account" }, dot("youtube"), el("strong", {}, "YouTube account"), ...body);
+  return el("div", { class: "rq-yt" }, el("span", { class: "rq-yt-name" }, dot("youtube"), "YouTube account"), ...body);
 }
+
+function setupPanel(d) {
+  const rows = Object.entries(d.capabilities).map(([p, c]) => el("tr", {},
+    el("td", {}, el("span", { class: "nowrap" }, dot(p), " ", label(p))),
+    el("td", {}, el("span", { class: `pill ${c.auto ? "pill-green" : "pill-slate"}` }, c.auto ? "Posts from here" : "Copy & post by hand")),
+    el("td", { class: "muted small" }, c.auto ? "" : friendlyReason(p, c.reason))));
+  $("rq-setup").replaceChildren(...[ // replaceChildren would print "null" for an empty slot
+    !d.drafting ? el("p", { class: "notice error" }, "Claude drafting is off (no ANTHROPIC_API_KEY). Replies can still be written by hand.") : null,
+    youtubeRow(),
+    el("div", { class: "table-wrap" }, el("table", { class: "data-table rq-platforms" },
+      el("thead", {}, el("tr", {}, el("th", {}, "Platform"), el("th", {}, "How replies go out"), el("th", {}, "Why"))),
+      el("tbody", {}, ...rows))),
+    el("p", { class: "muted small" }, `At most ${d.daily_limit} automatic posts per platform per day. Nothing is ever posted without a named approval and a confirmation.`),
+  ].filter(Boolean));
+}
+
+/** Server reasons mention environment variables; people need the plain version (admins get the detail on hover). */
+function friendlyReason(platform, reason = "") {
+  if (/\b[A-Z][A-Z0-9_]{3,}\b/.test(reason)) return `${label(platform)} isn't connected on the server yet.`;
+  if (/no posting api/i.test(reason)) return `${label(platform)} has no posting API.`;
+  return reason;
+}
+
+function routeText(item) {
+  const name = label(item.platform);
+  if (item.auto_post) return { text: `Posts to ${name} from here after approval.`, tip: item.post_route };
+  return { text: `Copy the reply and post it on ${name} yourself.`, tip: item.post_route };
+}
+
+// ---------------------------------------------------------------- list
 
 function replaceItem(item) {
   const i = st.data.items.findIndex((x) => x.id === item.id);
@@ -119,28 +171,18 @@ async function act(item, fn, busyText) {
   if (st.busy.has(item.id)) return;
   st.busy.add(item.id);
   const status = document.querySelector(`[data-status-for="${item.id}"]`);
-  if (status) status.textContent = busyText;
+  const card = document.getElementById(`rq-${item.id}`);
+  card?.classList.add("is-busy");
+  if (status) { status.textContent = busyText; status.classList.remove("error"); }
   try {
     const updated = await fn();
     if (updated) replaceItem(updated); else await load();
   } catch (err) {
-    if (status) status.textContent = err.message;
+    if (status) { status.textContent = err.message; status.classList.add("error"); }
   } finally {
     st.busy.delete(item.id);
+    card?.classList.remove("is-busy");
   }
-}
-
-function setupBanner(d) {
-  const lines = [];
-  if (!d.drafting) lines.push("ANTHROPIC_API_KEY is not set: write replies by hand, or add the key to draft with Claude.");
-  const chips = Object.entries(d.capabilities).map(([p, c]) =>
-    el("span", { class: `rq-cap ${c.auto ? "on" : "off"}`, title: c.reason || "Approved replies can be posted from here" },
-      dot(p), label(p), c.auto ? " · auto-post" : " · copy & post by hand"));
-  $("rq-setup").replaceChildren(
-    youtubeRow(),
-    el("div", { class: "rq-caps" }, ...chips),
-    ...lines.map((t) => el("p", { class: "notice error" }, t)),
-    el("p", { class: "muted hint" }, `Auto-posting is limited to ${d.daily_limit} replies per platform per day.`));
 }
 
 function counts(items) {
@@ -148,7 +190,7 @@ function counts(items) {
   for (const i of items) {
     if (i.status === "posted") c.posted += 1;
     else c.open += 1;
-    if (i.status === "approved") c.approved += 1;
+    if (i.status === "approved" || i.status === "failed") c.approved += 1;
   }
   return c;
 }
@@ -156,105 +198,191 @@ function counts(items) {
 function render() {
   const d = st.data;
   if (!d) return;
-  setupBanner(d);
+  setupPanel(d);
   const c = counts(d.items);
   for (const tab of document.querySelectorAll("#rq-tabs [data-filter]")) {
     tab.setAttribute("aria-selected", String(tab.dataset.filter === st.filter));
     tab.querySelector(".n").textContent = c[tab.dataset.filter];
   }
-  const inTab = (i) => ({ all: true, posted: i.status === "posted", approved: i.status === "approved",
+  const inTab = (i) => ({ all: true, posted: i.status === "posted", approved: i.status === "approved" || i.status === "failed",
     open: i.status !== "posted" })[st.filter];
   const items = d.items.filter(inTab);
-  $("rq-list").replaceChildren(...(items.length ? items.map((i) => card(i, d)) : [el("p", { class: "empty" },
-    d.items.length ? "Nothing in this tab." : "No replies yet. In Social listening > Open queries, open a question's answers and click \"Add to reply queue\".")]));
+  $("rq-list").replaceChildren(...(items.length ? items.map((i) => card(i, d)) : [emptyState(d)]));
   if (st.highlight) {
     document.getElementById(`rq-${st.highlight}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     st.highlight = null;
   }
 }
 
+function emptyState(d) {
+  if (d.items.length) return el("section", { class: "empty" }, el("h2", {}, "Nothing here"), el("p", {}, "Try another tab."));
+  return el("section", { class: "empty" }, el("h2", {}, "No replies yet"),
+    el("p", {}, "In Social listening, open a question's answers and choose “Add to reply queue”."),
+    el("p", {}, el("a", { class: "btn btn-ghost btn-sm", href: "#scan" }, "Go to Social listening")));
+}
+
+const fmt = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "");
+
+function stepper(item) {
+  const posted = item.status === "posted";
+  const approved = posted || item.status === "approved" || item.status === "failed" || item.status === "posting";
+  const steps = [
+    ["Drafted", true, item.reply ? "" : "Not written yet"],
+    ["Approved", approved, approved && item.approved_by ? `${item.approved_by} · ${fmt(item.approved_at)}` : ""],
+    ["Posted", posted, posted ? `${item.post_method === "api" ? "Automatically" : "By hand"} · ${item.posted_by || ""}` : ""],
+  ];
+  return el("ol", { class: "rq-steps", "aria-label": "Progress" }, ...steps.map(([name, done, sub]) =>
+    el("li", { class: done ? "done" : "" }, el("span", { class: "rq-step-dot", "aria-hidden": "true" }),
+      el("span", { class: "rq-step-text" }, el("b", {}, name), sub ? el("small", {}, sub) : null),
+      el("span", { class: "visually-hidden" }, done ? " (done)" : " (to do)"))));
+}
+
+function checkChips(item, d) {
+  if (!item.reply) return null;
+  const chips = [];
+  chips.push(el("li", { class: item.disclosure_ok ? "ok" : "bad" },
+    item.disclosure_ok ? `Names ${d.brand_name}` : `Must name ${d.brand_name || "the institution"}`));
+  if (item.nmc_flags.length) {
+    chips.push(...item.nmc_flags.map((f) => el("li", { class: "bad", title: `${f.issue} (${f.clause})` }, `NMC risk: “${f.match}”`)));
+  } else {
+    chips.push(el("li", { class: "ok" }, "No NMC risk words"));
+  }
+  if (/\[[^\]]+\]/.test(item.reply)) chips.push(el("li", { class: "bad" }, "Fill in the [PLACEHOLDER]s"));
+  const comp = item.compliance;
+  const review = comp ? el("details", { class: `rq-review v-${String(comp.verdict).toLowerCase()}` },
+    el("summary", {}, el("span", { class: "rq-verdict" }, comp.verdict), " Claude's compliance review",
+      comp.notes?.length ? el("span", { class: "muted" }, ` · ${comp.notes.length} notes`) : null),
+    comp.notes?.length ? el("ul", {}, ...comp.notes.map((n) => el("li", {}, n))) : null) : null;
+  return el("div", { class: "rq-checks-wrap" }, el("ul", { class: "rq-chips", "aria-label": "Checks" }, ...chips), review);
+}
+
+function moreMenu(item) {
+  const posted = item.status === "posted";
+  const menu = el("details", { class: "rq-more" },
+    el("summary", { "aria-label": "More actions", title: "More actions" }, "⋯"),
+    el("div", { class: "menu" },
+      link(item.source_url, "Open the question ↗"),
+      item.posted_url ? link(item.posted_url, "Open the posted reply ↗") : null,
+      !posted && can("CAMPAIGNS_REPLIES_DELETE") ? el("hr") : null,
+      !posted && can("CAMPAIGNS_REPLIES_DELETE") ? el("button", { type: "button", class: "danger", onclick: () => {
+        menu.open = false;
+        confirmDialog({ title: "Remove this reply?", message: "It will be deleted from the queue. The question itself isn't affected.", confirmText: "Remove reply", danger: true })
+          .then((ok) => { if (ok) act(item, () => api(`/api/replies/${item.id}`, "DELETE"), "Deleting…"); });
+      } }, "Delete from queue") : null));
+  return menu;
+}
+
 function card(item, d) {
   const posted = item.status === "posted";
-  const box = el("textarea", { class: "answer-input", rows: 6, maxlength: 3000, disabled: posted || null,
-    "aria-label": `Reply to: ${item.question}`, placeholder: "Write the reply, or draft it with Claude…" });
+  const btn = (text, onclick, cls = "btn-ghost") => el("button", { type: "button", class: `btn ${cls} btn-sm`, onclick }, text);
+  const status = el("span", { class: "rq-status-line", role: "status", "data-status-for": item.id });
+
+  // reply editor
+  const mayEdit = can("CAMPAIGNS_REPLIES_UPDATE");
+  const box = el("textarea", { class: "rq-editor", rows: 7, maxlength: MAX_CHARS, disabled: posted || !mayEdit || null,
+    "aria-label": `Reply to: ${item.question}`, placeholder: d.drafting ? "Write the reply, or use “Draft with Claude”…" : "Write the reply…" });
   box.value = item.reply || "";
-  const charCount = el("span", { class: "muted hint" }, `${box.value.length} characters`);
-  box.addEventListener("input", () => { charCount.textContent = `${box.value.length} characters · unsaved`; });
-  const status = el("span", { class: "muted hint", role: "status", "data-status-for": item.id });
+  const fit = () => { box.style.height = "auto"; box.style.height = `${Math.min(box.scrollHeight + 2, 640)}px`; };
+  const count = el("span", { class: "rq-count" }, `${box.value.length} / ${MAX_CHARS}`);
+  const save = btn("Save changes", () => act(item, () => api(`/api/replies/${item.id}`, "PUT", { reply: box.value }), "Saving…"));
+  save.hidden = true;
+  // Approval is refused while a red check fails; editing the text re-enables it (approve saves, then re-checks).
+  const blocked = Boolean(item.reply) && (!item.disclosure_ok || item.nmc_flags.length > 0 || /\[[^\]]+\]/.test(item.reply));
+  let approveBtn = null;
+  box.addEventListener("input", () => {
+    const dirty = box.value !== (item.reply || "");
+    count.textContent = `${box.value.length} / ${MAX_CHARS}${dirty ? " · unsaved" : ""}`;
+    save.hidden = !dirty;
+    if (approveBtn) {
+      approveBtn.disabled = blocked && !dirty;
+      if (dirty && status.dataset.hint) { status.textContent = ""; delete status.dataset.hint; }
+    }
+    fit();
+  });
+  requestAnimationFrame(fit);
+  document.fonts?.ready.then(fit); // re-measure once the web font has loaded (it changes line wrapping)
 
   const needReviewer = (fn) => () => {
-    if (!reviewer()) { status.textContent = "Enter your name (Reviewer) at the top first."; $("rq-reviewer").focus(); return; }
+    if (!reviewer()) { toggleSetup(true); status.textContent = "Add your name under Posting setup first."; $("rq-reviewer").focus(); return; }
     fn();
   };
-  const btn = (text, onclick, cls = "btn-ghost") => el("button", { type: "button", class: `btn ${cls} btn-sm`, onclick }, text);
-  const actions = [];
-  if (!posted) {
-    if (d.drafting) actions.push(btn(item.reply ? "Redraft with Claude" : "Draft with Claude",
+  const copy = async (then) => {
+    try { await navigator.clipboard.writeText(box.value); status.textContent = "Reply copied"; then?.(); }
+    catch { box.select(); status.textContent = "Press Ctrl+C to copy the selected reply."; }
+  };
+
+  // one main action per stage, the rest small
+  const secondary = [];
+  let primary = null;
+  if (!posted && mayEdit) {
+    if (d.drafting) secondary.push(btn(item.reply ? "Redraft with Claude" : "Draft with Claude",
       () => act(item, () => api(`/api/replies/${item.id}/draft`, "POST"), "Drafting with Claude…")));
-    actions.push(btn("Save edit", () => act(item, () => api(`/api/replies/${item.id}`, "PUT", { reply: box.value }), "Saving…")));
-    if (item.status === "draft") {
-      actions.push(btn("Approve", needReviewer(() => act(item, async () => {
-        if (box.value !== (item.reply || "")) await api(`/api/replies/${item.id}`, "PUT", { reply: box.value });
-        return api(`/api/replies/${item.id}/approve`, "POST", { approver: reviewer() });
-      }, "Checking & approving…")), "btn-primary"));
-    }
-    if ((item.status === "approved" || item.status === "failed") && item.approved_by) {
-      if (item.auto_post) {
-        actions.push(btn(`Post to ${label(item.platform)}`, needReviewer(() => {
-          if (!confirm(`Publish this reply publicly on ${label(item.platform)} as the brand account?\n\n${item.reply}`)) return;
-          act(item, () => api(`/api/replies/${item.id}/post`, "POST", { by: reviewer(), confirm: true }), "Posting…");
-        }), "btn-primary"));
-      }
-      actions.push(btn("Mark as posted", needReviewer(() => {
-        const url = prompt("Link to the reply you posted (optional):", "");
-        if (url === null) return;
-        act(item, () => api(`/api/replies/${item.id}/mark-posted`, "POST", { by: reviewer(), url: url.trim() || null }), "Saving…");
-      })));
-    }
+    secondary.push(save);
   }
-  const copy = btn("Copy reply", async () => {
-    try { await navigator.clipboard.writeText(box.value); status.textContent = "Copied ✓"; } catch { status.textContent = "Select the text and copy it manually."; }
-  });
-  actions.push(copy, link(item.source_url, "Open question ↗"));
-  if (!posted) {
-    actions.push(btn("Delete", () => {
-      if (confirm("Remove this reply from the queue?")) act(item, () => api(`/api/replies/${item.id}`, "DELETE"), "Deleting…");
+  if (item.status === "draft" && !can("CAMPAIGNS_REPLIES_APPROVE")) {
+    status.textContent = "Waiting for a reviewer to approve.";
+  } else if (item.status === "draft") {
+    primary = btn("Approve", needReviewer(() => act(item, async () => {
+      if (box.value !== (item.reply || "")) await api(`/api/replies/${item.id}`, "PUT", { reply: box.value });
+      return api(`/api/replies/${item.id}/approve`, "POST", { approver: reviewer() });
+    }, "Checking and approving…")), "btn-primary");
+    approveBtn = primary;
+    if (blocked) {
+      primary.disabled = true;
+      primary.title = "Fix the red checks first";
+      status.textContent = "Fix the red checks, then approve.";
+      status.dataset.hint = "1";
+    }
+  } else if ((item.status === "approved" || item.status === "failed") && item.approved_by && !can("CAMPAIGNS_REPLIES_POST")) {
+    status.textContent = "Approved. Waiting for someone who can post.";
+    secondary.push(btn("Copy reply", () => copy()));
+  } else if ((item.status === "approved" || item.status === "failed") && item.approved_by) {
+    const markPosted = btn("Mark as posted", needReviewer(async () => {
+      const url = await promptDialog({ title: "Mark as posted", message: "Paste the link to the reply you posted, so the team can find it later.",
+        label: "Link to your reply (optional)", type: "url", placeholder: "https://…", optional: true, confirmText: "Mark as posted",
+        validate: (v) => (v && !/^https?:\/\//.test(v) ? "Use a full link starting with https://" : "") });
+      if (url === null) return;
+      act(item, () => api(`/api/replies/${item.id}/mark-posted`, "POST", { by: reviewer(), url: url.trim() || null }), "Saving…");
     }));
+    if (item.auto_post) {
+      primary = btn(item.status === "failed" ? `Try posting again` : `Post to ${label(item.platform)}`, needReviewer(async () => {
+        if (!await confirmDialog({ title: `Post publicly on ${label(item.platform)}?`, message: `This reply will be published as the brand account:\n\n${item.reply}`,
+          confirmText: `Post to ${label(item.platform)}` })) return;
+        act(item, () => api(`/api/replies/${item.id}/post`, "POST", { by: reviewer(), confirm: true }), "Posting…");
+      }), "btn-primary");
+      secondary.push(btn("Copy reply", () => copy()), markPosted);
+    } else {
+      primary = btn("Copy reply", () => copy(() => window.open(item.source_url, "_blank", "noopener")), "btn-primary");
+      primary.title = "Copies the reply and opens the question so you can paste it";
+      secondary.push(markPosted);
+    }
+  } else if (posted) {
+    primary = item.posted_url ? el("a", { class: "btn btn-primary btn-sm", href: item.posted_url, target: "_blank", rel: "noopener noreferrer" }, "View posted reply ↗") : null;
+    secondary.push(btn("Copy reply", () => copy()));
   }
 
-  const checks = [];
-  if (item.reply) {
-    checks.push(el("li", { class: item.disclosure_ok ? "ok" : "bad" },
-      item.disclosure_ok ? `Names ${d.brand_name} (official account disclosed)` : `Must name ${d.brand_name || "the institution (set BRAND_NAME)"}`));
-    checks.push(...(item.nmc_flags.length
-      ? item.nmc_flags.map((f) => el("li", { class: "bad" }, `NMC: "${f.match}", ${f.issue} (${f.clause})`))
-      : [el("li", { class: "ok" }, "No NMC claim patterns found")]));
-    if (/\[[^\]]+\]/.test(item.reply)) checks.push(el("li", { class: "bad" }, "Contains [PLACEHOLDER]s to fill in"));
-  }
-  const comp = item.compliance;
-  const compNotes = comp ? el("p", { class: "muted hint" }, `Claude's check: ${comp.verdict}${comp.notes?.length ? ` · ${comp.notes.join(" · ")}` : ""}`) : null;
-
-  const meta = [
-    item.approved_by ? `Approved by ${item.approved_by} · ${String(item.approved_at).slice(0, 16).replace("T", " ")}` : null,
-    posted ? `Posted ${item.post_method === "api" ? "via API" : "by hand"} by ${item.posted_by} · ${String(item.posted_at).slice(0, 16).replace("T", " ")}` : null,
-  ].filter(Boolean);
-
-  return el("article", { class: `card rq-card is-${item.status}`, id: `rq-${item.id}` },
+  const route = routeText(item);
+  const left = el("div", { class: "rq-left" },
     el("div", { class: "rq-head" },
-      el("span", { class: "nowrap" }, dot(item.platform), " ", label(item.platform)),
-      el("span", { class: `rq-status s-${item.status}` }, STATUS_LABEL[item.status] || item.status),
-      el("span", { class: "muted hint" }, item.post_route)),
-    el("h3", { class: "rq-question" }, link(item.source_url, item.question)),
-    item.context?.length ? el("details", { class: "answers-panel" }, el("summary", {}, `Existing answers (${item.context.length})`),
-      el("ul", { class: "answers" }, ...item.context.map((t) => el("li", { class: "answer" }, el("p", { class: "answer-text" }, t))))) : null,
-    box, charCount,
-    checks.length ? el("ul", { class: "rq-checks" }, ...checks) : null,
-    compNotes,
+      el("span", { class: "rq-platform" }, dot(item.platform), label(item.platform)),
+      el("span", { class: `rq-status s-${item.status}` }, STATUS_LABEL[item.status] || item.status)),
+    el("h3", { class: "rq-question" }, item.question),
+    el("a", { class: "rq-source", href: item.source_url, target: "_blank", rel: "noopener noreferrer" }, "Open the question ↗"),
+    stepper(item),
+    item.context?.length ? el("details", { class: "rq-context" }, el("summary", {}, `Existing answers (${item.context.length})`),
+      el("ul", {}, ...item.context.map((t) => el("li", {}, t)))) : null,
+    item.log?.length ? el("details", { class: "rq-context rq-activity" }, el("summary", {}, `Activity (${item.log.length})`),
+      el("ul", {}, ...item.log.map((e) => el("li", {}, `${fmt(e.at)} · ${e.event}${e.by ? ` · ${e.by}` : ""}${e.detail ? ` · ${e.detail}` : ""}`)))) : null);
+
+  const right = el("div", { class: "rq-right" },
+    el("div", { class: "rq-editor-head" }, el("span", { class: "rq-label" }, "Reply"), count),
+    box,
+    checkChips(item, d),
     item.error ? el("p", { class: "notice error" }, item.error) : null,
-    meta.length ? el("p", { class: "muted hint" }, meta.join(" · ")) : null,
-    item.posted_url ? el("p", {}, link(item.posted_url, "View the posted reply ↗")) : null,
-    el("div", { class: "answer-actions" }, ...actions, status),
-    el("details", { class: "rq-log" }, el("summary", { class: "muted hint" }, "History"),
-      el("ul", {}, ...item.log.map((e) => el("li", { class: "muted hint" },
-        `${String(e.at).slice(0, 16).replace("T", " ")} · ${e.event}${e.by ? ` · ${e.by}` : ""}${e.detail ? ` · ${e.detail}` : ""}`)))));
+    el("p", { class: "rq-route", title: route.tip || "" }, route.text),
+    el("div", { class: "rq-actions" },
+      el("div", { class: "rq-actions-start" }, ...secondary),
+      el("div", { class: "rq-actions-end" }, status, primary, moreMenu(item))));
+
+  return el("article", { class: `card rq-card is-${item.status}`, id: `rq-${item.id}` }, left, right);
 }

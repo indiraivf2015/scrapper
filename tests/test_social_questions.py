@@ -9,10 +9,10 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from market_scraper import Aggregator, SearchRequest, Settings
-from market_scraper.analysis import open_queries
-from market_scraper.models import Record
-from market_scraper.sources.youtube import YouTubeSource
+from seo_connect import Aggregator, SearchRequest, Settings
+from seo_connect.analysis import open_queries
+from seo_connect.models import Record
+from seo_connect.sources.youtube import YouTubeSource
 
 BASE = Settings(max_retries=0, backoff_base=0.001, backoff_max=0.01, requests_per_second_per_host=0)
 

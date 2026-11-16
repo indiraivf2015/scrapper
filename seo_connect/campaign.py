@@ -1,7 +1,7 @@
 """Regional monthly campaign for one channel: calendar slots, each with a deliverable brief.
 
 Inputs are the regional research brief (regional_research.py) and three data sources: keyword research
-(Keyword Studio results or a fresh search), Google Trends for the top keywords, and social listening insights
+(Keyword research results or a fresh search), Google Trends for the top keywords, and social listening insights
 (open questions, pain points, trending topics, sentiment). Claude turns them into a channel-specific calendar
 and says, per slot, which data each choice was built from; check_sources() verifies that afterwards.
 The team writes the final content; each slot says what that content must achieve and contain.
@@ -22,7 +22,7 @@ import httpx
 from .config import Settings
 from .geo import Territory
 from .regional import nmc_flags
-from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT as NMC_RULES, ScriptGenError, post_check
+from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT as NMC_RULES, ScriptGenError, for_institution, post_check
 from .trends import TrendsError, google_trends
 
 log = logging.getLogger(__name__)
@@ -190,14 +190,14 @@ def compact_trends(trends: dict[str, Any] | None) -> list[dict[str, Any]]:
 
 
 async def campaign_trends(keywords: list[dict[str, Any]], state: str | None, seed: str = "",
-                          transport: httpx.AsyncBaseTransport | None = None
+                          transport: httpx.AsyncBaseTransport | None = None, serpapi_key: str | None = None
                           ) -> tuple[dict[str, Any] | None, str | None]:
     """Google Trends for the top keywords. Never raises: (result, None) or (None, why it is missing)."""
     terms = pick_trend_keywords(keywords, seed)
     if not terms:
         return None, "no short keywords to look up"
     try:
-        result = await google_trends(terms, state, TRENDS_TIMEFRAME, transport=transport)
+        result = await google_trends(terms, state, TRENDS_TIMEFRAME, transport=transport, serpapi_key=serpapi_key)
     except TrendsError as exc:
         log.warning("campaign planned without Google Trends: %s", exc)
         return None, str(exc)
@@ -302,7 +302,7 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
         "slots": per_week * weeks if channel != "google_ads" else weeks,
         "regional_research": regional.get("brief", {}),
         "keyword_research": keyword_list,
-        "keyword_origin": "Keyword Studio results" if keyword_origin == "studio" else "automatic local search",
+        "keyword_origin": "Keyword research results" if keyword_origin == "studio" else "automatic local search",
         "google_trends": {"geo": trends.get("geo"), "period": "last 3 months", "keywords": trend_rows,
                           "note": "Relative interest; change_pct compares the first and last month."}
                          if trend_rows and trends else {"unavailable": trends_error},
@@ -311,7 +311,7 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
     try:
         async with client.beta.messages.stream(
             model=settings.content_model, max_tokens=64000, betas=[FALLBACK_BETA], fallbacks="default",
-            system=PLANNER_SYSTEM,
+            system=for_institution(PLANNER_SYSTEM, settings),
             output_config={"effort": settings.content_effort,
                            "format": {"type": "json_schema", "schema": CAMPAIGN_SCHEMA}},
             messages=[{"role": "user", "content": "Plan this regional campaign and return the JSON object.\n\n"

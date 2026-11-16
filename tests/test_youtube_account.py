@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from market_scraper import Settings
+from seo_connect import Settings
 
 SETTINGS = replace(Settings(), youtube_oauth_client_id="cid.apps.googleusercontent.com",
                    youtube_oauth_client_secret="secret")
@@ -28,7 +28,7 @@ def make(tmp_path, settings=SETTINGS):
     from fastapi.testclient import TestClient
     from server import create_app
 
-    app = create_app(settings, allowed_hosts=["testserver"], youtube_account_file=tmp_path / "yt.json",
+    app = create_app(settings, require_login=False, allowed_hosts=["testserver"], youtube_account_file=tmp_path / "yt.json",
                      google_transport=httpx.MockTransport(google))
     return TestClient(app, follow_redirects=False)
 
@@ -78,7 +78,7 @@ def test_loopback_callback_is_reused_and_completes_the_sign_in():
     import socket
     import time as _time
 
-    from market_scraper.youtube_account import start_loopback
+    from seo_connect.youtube_account import start_loopback
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

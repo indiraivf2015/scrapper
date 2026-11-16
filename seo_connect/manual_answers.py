@@ -43,11 +43,14 @@ def answer_key(source_url: str | None, question: str) -> str:
 
 
 class ManualAnswers:
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None, table: Any = None) -> None:
+        self.path = None if table is not None else path
+        self.table = table  # seo_connect.db.Table
         self._lock = threading.Lock()
         self._data: dict[str, dict[str, Any]] = {}
-        if path:
+        if table is not None:
+            self._data = table.load()
+        elif path:
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 self._data = loaded if isinstance(loaded, dict) else {}
@@ -84,6 +87,9 @@ class ManualAnswers:
             return {"key": key, "answers": list(self._data.get(key, {}).get("answers", []))}
 
     def _write(self) -> None:
+        if self.table is not None:
+            self.table.sync(self._data)
+            return
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)

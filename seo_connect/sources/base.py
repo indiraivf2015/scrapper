@@ -36,7 +36,7 @@ class Source(ABC):
         self.http = ctx.http
         self.serp = ctx.serp
         self.warnings: list[str] = []  # partial failures that didn't sink the whole source
-        self.log = logging.getLogger(f"market_scraper.sources.{self.name}")
+        self.log = logging.getLogger(f"seo_connect.sources.{self.name}")
 
     @abstractmethod
     def availability(self) -> tuple[bool, str]:

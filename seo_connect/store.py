@@ -16,7 +16,7 @@ from typing import Any
 from .utils import utc_now_iso
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
-SUMMARY_FIELDS = ("keyword", "source", "country", "language", "region", "total_keywords", "counts")
+SUMMARY_FIELDS = ("keyword", "source", "country", "language", "region", "total_keywords", "counts", "project_id")
 
 
 def valid_id(search_id: str) -> bool:
@@ -24,12 +24,15 @@ def valid_id(search_id: str) -> bool:
 
 
 class SearchStore:
-    def __init__(self, root: Path | None = None, *, keep: int = 300) -> None:
-        self.root = root
+    def __init__(self, root: Path | None = None, *, keep: int = 300, table: Any = None) -> None:
+        self.root = None if table is not None else root
+        self.table = table  # seo_connect.db.Table: searches live in PostgreSQL (summary in the meta column)
         self.keep = keep
         self._memory: dict[str, dict[str, Any]] = {}
         self._index: list[dict[str, Any]] = []
-        if root:
+        if table is not None:
+            self._index = [meta for _, meta in table.list_meta(keep) if meta]
+        elif root:
             root.mkdir(parents=True, exist_ok=True)
             try:
                 self._index = json.loads((root / "index.json").read_text(encoding="utf-8"))
@@ -45,7 +48,9 @@ class SearchStore:
         for old in self._index[self.keep:]:
             self._remove(old["id"])
         self._index = self._index[: self.keep]
-        if self.root:
+        if self.table is not None:
+            self.table.put(search_id, result, summary)
+        elif self.root:
             self._write(self.root / f"{search_id}.json", result)
             self._write_index()
         else:
@@ -58,6 +63,8 @@ class SearchStore:
     def get(self, search_id: str) -> dict[str, Any] | None:
         if not valid_id(search_id):
             return None
+        if self.table is not None:
+            return self.table.get(search_id)
         if not self.root:
             return self._memory.get(search_id)
         try:
@@ -76,7 +83,9 @@ class SearchStore:
 
     def _remove(self, search_id: str) -> None:
         self._memory.pop(search_id, None)
-        if self.root and valid_id(search_id):
+        if self.table is not None and valid_id(search_id):
+            self.table.delete(search_id)
+        elif self.root and valid_id(search_id):
             (self.root / f"{search_id}.json").unlink(missing_ok=True)
 
     def _write_index(self) -> None:

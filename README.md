@@ -1,6 +1,6 @@
-# Market Scraper (Keyword Studio)
+# SEO Connect: SEO, content and keyword research
 
-A research and campaign-planning tool for Indira IVF's marketing team. It has two sections:
+SEO Connect is a research and campaign-planning tool for Indira IVF's marketing team. It has two sections:
 
 1. **Research**: what people search for, ask and discuss about a topic, across Google, YouTube, Instagram,
    Facebook, Reddit and Quora, plus Google Trends.
@@ -19,8 +19,52 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (source .venv/bin/activate on macOS/Linux)
 pip install -r requirements.txt
 copy .env.example .env            # then fill in the keys you have
-python server.py --open           # web UI at http://127.0.0.1:8000
+python server.py --open           # http://127.0.0.1:8000: the first visit asks you to create the admin account
 ```
+
+## Database
+
+SEO Connect stores its data in PostgreSQL when `DB_HOST` is set in `.env`, and in JSON files under `data/` when it
+isn't. On UAT it uses its own database, **`seo_connect_db`**, on the same RDS server as the marketing agent
+(`marketing_db`), reached through the SSH tunnel on `localhost:15432`:
+
+```
+DB_HOST=localhost
+DB_PORT=15432
+DB_USERNAME=aideveloper
+DB_PASSWORD=...
+DB_DATABASE=seo_connect_db
+DB_SSL=true
+```
+
+- Tables are created on startup: `users`, `searches`, `replies`, `manual_answers`, `ai_answers`, `audits`,
+  `settings` (YouTube connection) and `cache` (Trends, regional research). Each row is `id`, `data` (JSONB),
+  `meta` (summary for list pages), `created_at`, `updated_at`; user emails are unique.
+- Move existing files into the database once with `python scripts/migrate_to_db.py` (safe to re-run; files are kept).
+- If the tunnel is down the server stops at startup with a clear message instead of silently using files.
+- `SEO_CONNECT_TEST_DB=1 python -m pytest tests/test_db.py` tests against the real database in a throwaway schema.
+
+## Accounts
+
+Everyone signs in with an email and password. There is no sign-up and no default password. On the first run, open
+SEO Connect on the server itself (http://127.0.0.1:8000) and create the first admin there; for security that form only
+works on the server machine, not through nginx or from another computer. Or, from a terminal on the server, run
+`python scripts/create_user.py --admin`. Admins then add the rest of the team under **Administration > Users**
+(add, edit name or role, disable, reset password, delete).
+
+| Role | Can |
+|------|-----|
+| Admin | Everything, plus manage accounts |
+| Member | Use every tool, change their own name and password under **My account** |
+
+- Passwords are hashed with scrypt in `data/users.json` (git-ignored). At least 8 characters, with a letter and a number.
+- Sessions are HttpOnly cookies that last 12 hours. A restart signs everyone out. Five wrong passwords lock that
+  email for 15 minutes.
+- Disabling, deleting or resetting an account signs it out at once. Changing your own password signs out your other
+  browsers.
+- Reply queue approvals and posts are recorded under the signed-in account's name.
+- Over a network, put nginx with HTTPS in front so passwords don't travel in clear text (the cookie is marked
+  `Secure` when nginx sends `X-Forwarded-Proto: https`).
 
 Keys in `.env`:
 
@@ -62,11 +106,13 @@ python main.py "standing desk" -p google,reddit,youtube -n 20 -c 15 -o results.j
 ## Layout
 
 ```
-server.py                   web UI + JSON API
+server.py                   web UI + JSON API (every /api route needs a signed-in account)
+scripts/create_user.py      creates an account from the command line (first admin)
 main.py                     CLI
 scripts/build_geo.py        rebuilds ui/geo.json from the LGD open-data mirror
-market_scraper/
+seo_connect/
   config.py                 .env -> Settings
+  accounts.py               accounts (scrypt), sessions, sign-in lockout
   http.py, serp.py          HTTP client (retries, rate limits), Serper / SerpApi
   sources/                  one module per platform
   analysis.py               sentiment, trending topics, questions, open queries, pain points

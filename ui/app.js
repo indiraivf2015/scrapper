@@ -1,4 +1,4 @@
-// Market Scraper UI. Every value from the payload is scraped, untrusted text:
+// SEO Connect UI. Every value from the payload is scraped, untrusted text:
 // it is only ever inserted with textContent (via el()), never as HTML.
 
 import { $, LABELS, describeError, dot, download, el, label, link, slug, toCsv } from "./common.js";
@@ -7,6 +7,11 @@ import { initKeywords, startPlan } from "./keywords.js";
 import { initCampaign, refreshSources, saveSocialInsights } from "./campaign.js";
 import { initTrends } from "./trends.js";
 import { addToReplyQueue, initReplies, showReplies } from "./replies.js";
+import { bootAuth, canView, firstAllowedHash, showAccount, showUsers } from "./auth.js";
+import { initAdmin, showProjects, showRoles } from "./admin.js";
+import { initSelects } from "./select.js";
+import { enhanceDialogs } from "./dialog.js";
+import { initAudit, showAudit, showSchema } from "./audit.js";
 
 const TYPE_LABELS = {
   organic_result: "Search result", people_also_ask: "People also ask", related_search: "Related search",
@@ -15,7 +20,7 @@ const TYPE_LABELS = {
   serp_discovery: "Found via search",
 };
 const PAGE_SIZE = 50;
-const PREFS_KEY = "market-scraper:prefs";
+const PREFS_KEY = "seo-connect:prefs";
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
 const state = {
@@ -169,7 +174,7 @@ function setBusy(busy, platforms = []) {
 
 function showReport(payload) {
   if (!payload || !Array.isArray(payload.results) || !payload.platforms) {
-    showNotice("That file isn't a Market Scraper results file.", true);
+    showNotice("That file isn't an SEO Connect results file.", true);
     return;
   }
   state.payload = payload;
@@ -649,11 +654,22 @@ const RESULT_COLUMNS = ["timestamp", "platform", "record_type", "title", "conten
 // ---------------------------------------------------------------- tabs
 
 function showView() {
-  const views = ["explore", "keywords", "scan", "trends", "campaign", "replies"];
+  const views = ["explore", "keywords", "scan", "trends", "campaign", "replies", "account", "users", "audit", "schema", "roles", "projects"];
   const view = { "#keywords": "keywords", "#scan": "scan", "#trends": "trends", "#campaign": "campaign",
-    "#replies": "replies" }[location.hash] || "explore";
+    "#replies": "replies", "#account": "account", "#users": "users", "#audit": "audit", "#schema": "schema",
+    "#roles": "roles", "#projects": "projects" }[location.hash.split("?")[0]] || "explore";
+  if (!canView(view)) { // a page this role can't open (old bookmark, link from someone else): go to one it can
+    location.replace(firstAllowedHash());
+    return;
+  }
   if (view === "campaign") refreshSources();
   if (view === "replies") showReplies();
+  if (view === "account") showAccount();
+  if (view === "users") showUsers();
+  if (view === "audit") showAudit();
+  if (view === "schema") showSchema();
+  if (view === "roles") showRoles();
+  if (view === "projects") showProjects();
   for (const v of views) $(`${v}-view`).hidden = v !== view;
   if (view === "explore" && !routeExplore(location.hash)) {
     history.replaceState(null, "", "#searches");
@@ -682,6 +698,8 @@ function init() {
   initTrends({ onPlan: (keyword) => startPlan({ keyword, country: "in" }) });
   initCampaign();
   initReplies();
+  initAudit();
+  initAdmin();
   $("oq-csv").addEventListener("click", exportOpenQueries);
   window.addEventListener("hashchange", showView);
   showView();
@@ -718,4 +736,6 @@ function init() {
   });
 }
 
-init();
+enhanceDialogs(); // close button + shared look for every page dialog
+initSelects(); // themed dropdowns for every <select>, including ones added later
+bootAuth(init); // the tools start only once someone is signed in

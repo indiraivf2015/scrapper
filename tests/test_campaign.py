@@ -10,14 +10,14 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from market_scraper import Settings
-from market_scraper.analysis import open_queries
-from market_scraper.campaign import (LIMITS, build_campaign, campaign_trends, check_ads, check_sources,
+from seo_connect import Settings
+from seo_connect.analysis import open_queries
+from seo_connect.campaign import (LIMITS, build_campaign, campaign_trends, check_ads, check_sources,
                                      compact_trends, pick_trend_keywords)
-from market_scraper.geo import TerritoryError, territory_from
-from market_scraper.models import Record
-from market_scraper import regional_research
-from market_scraper.trends import google_trends
+from seo_connect.geo import TerritoryError, territory_from
+from seo_connect.models import Record
+from seo_connect import regional_research
+from seo_connect.trends import google_trends
 
 BRIEF = {"territory_summary": "Delhi", "languages": {"primary": "Hindi", "others": ["English"], "script": "Devanagari",
                                                     "tone_notes": "Hinglish"},
@@ -183,7 +183,7 @@ def test_open_queries_carry_fetched_answers_under_their_question():
 
 
 def test_google_trends_retries_after_rate_limit_then_reports_it(monkeypatch):
-    from market_scraper import trends
+    from seo_connect import trends
 
     monkeypatch.setattr(trends, "RETRY_DELAYS", (0.0, 0.0))
     calls = {"explore": 0}
@@ -246,7 +246,7 @@ def test_campaign_trends_success_gives_direction_change_and_rising_searches():
 
 
 def test_campaign_trends_failure_and_missing_data_never_raise(monkeypatch):
-    from market_scraper import trends
+    from seo_connect import trends
 
     monkeypatch.setattr(trends, "RETRY_DELAYS", (0.0, 0.0))
 
@@ -294,7 +294,7 @@ def test_campaign_sends_all_three_sources_and_checks_the_plan_uses_them():
                                      trends=trends_result, social=social))
 
     sent = json.loads(stream.kwargs["messages"][0]["content"].split("\n\n", 1)[1])
-    assert sent["keyword_origin"] == "Keyword Studio results"
+    assert sent["keyword_origin"] == "Keyword research results"
     assert not any("nova" in k for k in sent["keyword_research"]), "competitor brands stay filtered"
     assert sent["keyword_research"][0].startswith("ivf in delhi"), "local terms stay first"
     assert {r["keyword"] for r in sent["google_trends"]["keywords"]} == {"ivf", "iui", "ivf cost"}
@@ -350,7 +350,7 @@ def suggest_or_trends(request: httpx.Request) -> httpx.Response:
 
 def test_campaign_endpoint_prefers_studio_keywords_and_survives_trends_failure(monkeypatch):
     import server
-    from market_scraper import trends
+    from seo_connect import trends
 
     seen = {}
 
@@ -365,7 +365,7 @@ def test_campaign_endpoint_prefers_studio_keywords_and_survives_trends_failure(m
     monkeypatch.setattr(server, "regional_brief", fake_regional)
     monkeypatch.setattr(server, "build_campaign", fake_build)
     settings = Settings(max_retries=1, backoff_base=0.001, backoff_max=0.01, keyword_rps=0)
-    client = TestClient(server.create_app(settings, transport=httpx.MockTransport(suggest_or_trends)))
+    client = TestClient(server.create_app(settings, require_login=False, transport=httpx.MockTransport(suggest_or_trends)))
     base = {"territory": {"state": "Delhi"}, "month": "2026-12", "channels": ["instagram"], "channel": "instagram"}
 
     res = client.post("/api/campaign", json={**base, "keywords": STUDIO[:3], "social": {

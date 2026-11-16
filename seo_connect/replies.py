@@ -25,7 +25,7 @@ from .config import Settings
 from .manual_answers import answer_key
 from .publishers import MAX_LENGTH, PublishError, capabilities, publish, target_for
 from .regional import nmc_flags
-from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT, ScriptGenError
+from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT, ScriptGenError, for_institution
 from .utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -57,8 +57,8 @@ question on a social platform (online reputation management). The same NMC rules
 - Answer the actual question helpfully, kindly and specifically, in plain language. Correct
   misinformation in the existing answers politely, without naming or criticising anyone.
 - Open with the substance, not a greeting formula. No hashtags, no emojis, no links, no phone numbers,
-  no booking invitation. The only call to action allowed: suggest consulting a qualified fertility
-  specialist for personal advice.
+  no booking invitation. The only call to action allowed: suggest consulting a qualified <<SPECIALIST>>
+  for personal advice.
 - Disclose who is speaking: end with a line like "- [Institution name] team (official account)" using the
   institution_name given. Never pretend to be a patient or an independent person.
 - Never ask for or refer to the asker's medical details; no diagnosis for an individual.
@@ -99,7 +99,7 @@ async def draft_reply(settings: Settings, item: dict[str, Any], *,
     try:
         response = await client.beta.messages.create(
             model=settings.content_model, max_tokens=4000, betas=[FALLBACK_BETA], fallbacks="default",
-            cache_control={"type": "ephemeral"}, system=REPLY_SYSTEM,
+            cache_control={"type": "ephemeral"}, system=for_institution(REPLY_SYSTEM, settings),
             output_config={"effort": settings.content_effort, "format": {"type": "json_schema", "schema": REPLY_SCHEMA}},
             messages=[{"role": "user", "content": "Write the reply for this question and return the JSON object.\n\n"
                                                   + json.dumps(brief, ensure_ascii=False, indent=2)}],
@@ -128,12 +128,18 @@ async def draft_reply(settings: Settings, item: dict[str, Any], *,
 # ------------------------------------------------------------------ queue
 
 class ReplyQueue:
-    def __init__(self, settings: Settings, path: Path | None = None) -> None:
+    def __init__(self, settings: Settings, path: Path | None = None, table: Any = None,
+                 settings_for: Any = None) -> None:
         self.settings = settings
-        self.path = path
+        # project id -> Settings (brand name, posting accounts). Without projects every reply uses `settings`.
+        self.settings_for = settings_for
+        self.path = None if table is not None else path
+        self.table = table  # seo_connect.db.Table: the queue lives in PostgreSQL
         self._lock = threading.Lock()
         self._items: dict[str, dict[str, Any]] = {}
-        if path:
+        if table is not None:
+            self._items = table.load()
+        elif path:
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 self._items = {i["id"]: i for i in loaded if isinstance(i, dict) and "id" in i}
@@ -146,10 +152,22 @@ class ReplyQueue:
 
     # -------------------------------------------------- reads
 
-    def list(self) -> list[dict[str, Any]]:
+    def _cfg(self, item: dict[str, Any]) -> Settings:
+        if self.settings_for is None:
+            return self.settings
+        return self.settings_for(item.get("project_id"))
+
+    def list(self, project_id: str | None = None, default_project: str | None = None) -> list[dict[str, Any]]:
+        """All replies, or one project's (replies saved before projects belong to the default project)."""
         with self._lock:
             items = sorted(self._items.values(), key=lambda i: i["created_at"], reverse=True)
+            if project_id is not None:
+                items = [i for i in items if (i.get("project_id") or default_project) == project_id]
             return [self._view(i) for i in items]
+
+    def project_of(self, item_id: str, default_project: str | None = None) -> str | None:
+        with self._lock:
+            return self._require(item_id).get("project_id") or default_project
 
     def get(self, item_id: str) -> dict[str, Any]:
         with self._lock:
@@ -157,7 +175,8 @@ class ReplyQueue:
 
     def _view(self, item: dict[str, Any]) -> dict[str, Any]:
         target = target_for(item["platform"], item["source_url"], item.get("graph_id"))
-        caps = capabilities(self.settings).get(item["platform"], {"auto": False, "reason": "No posting API"})
+        cfg = self._cfg(item)
+        caps = capabilities(cfg).get(item["platform"], {"auto": False, "reason": "No posting API"})
         if not target and not caps["auto"]:
             route = caps["reason"]  # e.g. Quora: no posting API at all
         elif not target:
@@ -168,7 +187,7 @@ class ReplyQueue:
             route = caps["reason"]
         return {**item,
                 "nmc_flags": nmc_flags(item.get("reply", "")),
-                "disclosure_ok": disclosure_ok(item.get("reply", ""), self.settings.brand_name),
+                "disclosure_ok": disclosure_ok(item.get("reply", ""), cfg.brand_name),
                 "auto_post": bool(target and caps["auto"]),
                 "post_route": route}
 
@@ -182,9 +201,10 @@ class ReplyQueue:
 
     def add(self, *, question: str, platform: str, record_type: str, source_url: str,
             graph_id: str | None = None, context: list[str] | None = None,
-            reply: str | None = None) -> dict[str, Any]:
-        key = answer_key(source_url, question)
-        start = self._with_disclosure(reply) if reply and reply.strip() else ""
+            reply: str | None = None, project_id: str | None = None) -> dict[str, Any]:
+        key = answer_key(source_url, question) + (f"@{project_id}" if project_id else "")
+        cfg = self.settings_for(project_id) if self.settings_for and project_id else self.settings
+        start = self._with_disclosure(reply, cfg) if reply and reply.strip() else ""
         with self._lock:
             existing = next((i for i in self._items.values() if i["key"] == key), None)
             if existing:
@@ -193,7 +213,7 @@ class ReplyQueue:
                     self._log(existing, "started from the written answer")
                 return self._view(existing)
             now = utc_now_iso()
-            item = {"id": uuid.uuid4().hex, "key": key, "created_at": now, "updated_at": now,
+            item = {"id": uuid.uuid4().hex, "key": key, "project_id": project_id, "created_at": now, "updated_at": now,
                     "question": question[:300], "platform": platform, "record_type": record_type,
                     "source_url": source_url, "graph_id": graph_id,
                     "context": [c[:2000] for c in (context or []) if c][:5],
@@ -264,16 +284,18 @@ class ReplyQueue:
                 raise ReplyError("This question can't be answered through an API. Copy the reply, post it by hand, "
                                  "then use 'Mark as posted'.")
             today = utc_now_iso()[:10]
+            cfg = self._cfg(item)
             sent_today = sum(1 for i in self._items.values() if i["platform"] == item["platform"]
+                             and i.get("project_id") == item.get("project_id")  # each project posts from its own account
                              and i.get("post_method") == "api" and (i.get("posted_at") or "").startswith(today))
-            if sent_today >= self.settings.reply_daily_limit:
+            if sent_today >= cfg.reply_daily_limit:
                 raise ReplyError(f"Daily limit reached: {sent_today} {item['platform']} replies auto-posted today "
-                                 f"(REPLY_DAILY_LIMIT={self.settings.reply_daily_limit}). This protects the account "
+                                 f"(REPLY_DAILY_LIMIT={cfg.reply_daily_limit}). This protects the account "
                                  "from being flagged as spam.")
             item["status"] = "posting"  # blocks a second click while the request is out
             text = item["reply"]
         try:
-            url = await publish(self.settings, target, text, transport=transport)
+            url = await publish(cfg, target, text, transport=transport)
         except PublishError as exc:
             with self._lock:
                 item.update(status="failed", error=str(exc))
@@ -285,9 +307,9 @@ class ReplyQueue:
             self._log(item, f"posted via {target.platform} API", by=by, detail=url)
             return self._view(item)
 
-    def _with_disclosure(self, text: str) -> str:
+    def _with_disclosure(self, text: str, cfg: Settings | None = None) -> str:
         text = text.strip()[:MAX_REPLY_CHARS - 80]
-        brand = self.settings.brand_name
+        brand = (cfg or self.settings).brand_name
         if brand and disclosure_ok(text, brand):
             return text
         return f"{text}\n\n- {brand or '[INSTITUTION NAME]'} team (official account)"
@@ -303,11 +325,12 @@ class ReplyQueue:
         text = item.get("reply", "").strip()
         if not text:
             raise ReplyError("Write or draft the reply first.")
-        if not self.settings.brand_name:
-            raise ReplyError("Set BRAND_NAME in .env (and restart): official replies must name the institution "
-                             "(NMC Cl. 8.3 i).")
-        if not disclosure_ok(text, self.settings.brand_name):
-            raise ReplyError(f"The reply must name \"{self.settings.brand_name}\" so readers know it's the "
+        brand = self._cfg(item).brand_name
+        if not brand:
+            raise ReplyError("Set the project's brand name (Projects page) first: official replies must name the "
+                             "institution (NMC Cl. 8.3 i).")
+        if not disclosure_ok(text, brand):
+            raise ReplyError(f"The reply must name \"{brand}\" so readers know it's the "
                              "institution's official account.")
         if "[" in text and "]" in text:
             raise ReplyError("Fill in or remove every [PLACEHOLDER] before approving.")
@@ -337,6 +360,9 @@ class ReplyQueue:
         self._write()
 
     def _write(self) -> None:
+        if self.table is not None:
+            self.table.sync(self._items)
+            return
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)

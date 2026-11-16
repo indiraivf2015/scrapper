@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import httpx
 
-from market_scraper import Settings
-from market_scraper.answer_writer import AiAnswers, answers_for
+from seo_connect import Settings
+from seo_connect.answer_writer import AiAnswers, answers_for
 
 SETTINGS = replace(Settings(), anthropic_api_key="k", brand_name="Indira IVF")
 ITEMS = [{"question": "Is IVF painful?", "source_url": "https://www.quora.com/Is-IVF-painful", "platform": "quora"},
@@ -57,14 +57,14 @@ def test_open_answers_endpoint_and_use_as_reply(monkeypatch):
     from fastapi.testclient import TestClient
 
     import server
-    from market_scraper import answer_writer
+    from seo_connect import answer_writer
 
     async def fake_write(settings, questions, client=None):
         return {q["key"]: {"answer": f"Plain answer to: {q['question']}", "language": "English", "nmc_flags": []}
                 for q in questions}
 
     monkeypatch.setattr(answer_writer, "write_answers", fake_write)
-    app = server.create_app(SETTINGS, transport=httpx.MockTransport(lambda r: httpx.Response(404)),
+    app = server.create_app(SETTINGS, require_login=False, transport=httpx.MockTransport(lambda r: httpx.Response(404)),
                             allowed_hosts=["testserver"])
     with TestClient(app) as client:
         body = {"items": ITEMS[:1]}

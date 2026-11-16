@@ -10,9 +10,9 @@ import httpx
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
-from market_scraper import Settings
-from market_scraper.keywords import KeywordEngine, KeywordRequest, classify_intent, cluster_keywords, is_relevant
-from market_scraper.planner import _DAY_OFFSET, build_calendar, month_slots, suggest_title
+from seo_connect import Settings
+from seo_connect.keywords import KeywordEngine, KeywordRequest, classify_intent, cluster_keywords, is_relevant
+from seo_connect.planner import _DAY_OFFSET, build_calendar, month_slots, suggest_title
 from server import create_app
 
 SETTINGS = Settings(max_retries=1, backoff_base=0.001, backoff_max=0.01, keyword_rps=0)
@@ -99,7 +99,7 @@ def test_calendar_respects_cadence_and_channel_fit():
 
 
 def test_region_plan_skips_other_cities():
-    from market_scraper.planner import is_other_city
+    from seo_connect.planner import is_other_city
     assert is_other_city("ivf cost in mumbai", "Jaipur")
     assert not is_other_city("ivf cost in jaipur", "Jaipur")
     assert not is_other_city("ivf cost in mumbai", None)  # All India keeps every city
@@ -112,7 +112,7 @@ def test_titles():
 
 
 def test_plan_and_excel_endpoints():
-    client = TestClient(create_app(SETTINGS, transport=httpx.MockTransport(suggest)))
+    client = TestClient(create_app(SETTINGS, require_login=False, transport=httpx.MockTransport(suggest)))
     res = client.post("/api/plan", json={"keyword": "IVF", "country": "in", "region": "Jaipur", "month": "2026-12",
                                          "cadence": {"blog": 2, "instagram": 3, "youtube": 1}})
     assert res.status_code == 200, res.text
@@ -128,7 +128,7 @@ def test_plan_and_excel_endpoints():
 
 
 def test_excel_never_writes_formulas():
-    client = TestClient(create_app(SETTINGS))
+    client = TestClient(create_app(SETTINGS, require_login=False))
     plan = {"seed": "x", "month": "2026-12", "channels": {"blog": "Website blog"},
             "items": [{"date": "2026-12-01", "channel": "blog", "title": "=HYPERLINK(\"http://evil\")", "keyword": "x"}]}
     wb = load_workbook(BytesIO(client.post("/api/plan/xlsx", json={"plan": plan}).content))
@@ -137,7 +137,7 @@ def test_excel_never_writes_formulas():
 
 
 def test_plan_validation():
-    client = TestClient(create_app(SETTINGS))
+    client = TestClient(create_app(SETTINGS, require_login=False))
     bad = [{"keyword": "x", "month": "2026-13"}, {"keyword": "x", "month": "2026-12", "region": "<script>"},
            {"keyword": "x", "month": "2026-12", "cadence": {"tiktok": 2}},
            {"keyword": "x", "month": "2026-12", "cadence": {"blog": 0}}]
@@ -146,7 +146,7 @@ def test_plan_validation():
 
 
 def test_searches_are_saved_listed_and_deleted(tmp_path):
-    client = TestClient(create_app(SETTINGS, transport=httpx.MockTransport(suggest), store_dir=tmp_path))
+    client = TestClient(create_app(SETTINGS, require_login=False, transport=httpx.MockTransport(suggest), store_dir=tmp_path))
     res = client.post("/api/keywords", json={"keyword": "ivf", "country": "in", "region": "Jaipur"})
     assert res.status_code == 200, res.text
     search_id = res.json()["id"]
@@ -155,7 +155,7 @@ def test_searches_are_saved_listed_and_deleted(tmp_path):
     assert "keywords" not in listed[0], "the history list carries summaries only"
 
     # survives a restart
-    reopened = TestClient(create_app(SETTINGS, store_dir=tmp_path))
+    reopened = TestClient(create_app(SETTINGS, require_login=False, store_dir=tmp_path))
     assert reopened.get(f"/api/searches/{search_id}").json()["total_keywords"] == res.json()["total_keywords"]
 
     assert reopened.get("/api/searches/..%2F..%2Fsecrets").status_code == 404
@@ -166,7 +166,7 @@ def test_searches_are_saved_listed_and_deleted(tmp_path):
 
 
 def test_regional_calendar_adds_state_events_languages_and_nmc_reframes():
-    from market_scraper.regional import nmc_flags, resolve_place
+    from seo_connect.regional import nmc_flags, resolve_place
 
     assert resolve_place("Salt Lake Kolkata") == {"area": "Salt Lake", "city": "Kolkata", "state": "West Bengal"}
     assert resolve_place("Jaipur")["state"] == "Rajasthan"

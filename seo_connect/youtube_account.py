@@ -85,10 +85,14 @@ def exchange(settings: Settings, code: str, redirect: str, *,
 class YouTubeAccount:
     """The connected channel's refresh token, kept in a git-ignored JSON file (memory only without a path)."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None, table: Any = None, key: str = "youtube_account") -> None:
+        self.path = None if table is not None else path
+        self.table = table  # seo_connect.db.Table ("settings"): one row per project, id = key
+        self.key = key
         self._data: dict[str, Any] = {}
-        if path:
+        if table is not None:
+            self._data = table.get(key) or {}
+        elif path:
             try:
                 self._data = json.loads(path.read_text(encoding="utf-8"))
             except (FileNotFoundError, ValueError):
@@ -111,6 +115,12 @@ class YouTubeAccount:
         self._write()
 
     def _write(self) -> None:
+        if self.table is not None:  # only this project's row: never touch other projects' connections
+            if self._data:
+                self.table.put(self.key, self._data)
+            else:
+                self.table.delete(self.key)
+            return
         if not self.path:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,22 +134,23 @@ class PendingSignIns:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: dict[str, tuple[float, str, str]] = {}
+        self._items: dict[str, tuple[float, str, str, str | None]] = {}
 
-    def new(self, redirect: str, return_to: str) -> str:
+    def new(self, redirect: str, return_to: str, project: str | None = None) -> str:
         state = secrets.token_urlsafe(24)
         with self._lock:
             now = time.monotonic()
             self._items = {k: v for k, v in self._items.items() if now - v[0] < STATE_TTL}
-            self._items[state] = (now, redirect, return_to)
+            self._items[state] = (now, redirect, return_to, project)
         return state
 
-    def take(self, state: str) -> tuple[str, str] | None:
+    def take(self, state: str) -> tuple[str, str, str | None] | None:
+        """(redirect, return_to, project) for a sign-in started here; None if unknown or expired."""
         with self._lock:
             item = self._items.pop(state or "", None)
         if not item or time.monotonic() - item[0] > STATE_TTL:
             return None
-        return item[1], item[2]
+        return item[1], item[2], item[3]
 
 
 _LISTENERS: dict[int, threading.Thread] = {}

@@ -19,7 +19,7 @@ import anthropic
 from .config import Settings
 from .manual_answers import answer_key
 from .regional import nmc_flags
-from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT, ScriptGenError
+from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT, ScriptGenError, for_institution
 from .utils import utc_now_iso
 
 MAX_BATCH = 30
@@ -31,13 +31,13 @@ TASK NOW: answer each question below the way a knowledgeable, warm person would 
 forum: plain words, specific, directly answering what was asked. The same NMC rules apply in full.
 - Sound human: short paragraphs, natural phrasing, no headings, no bullet lists unless steps truly
   need them, no "Great question!", no marketing tone, no hashtags, emojis or links.
-- NEVER write as a patient or claim personal experience ("I did IVF", "my wife", "in my case").
+- NEVER write as a patient or claim personal experience ("I had this done", "my wife", "in my case").
   Explain, don't testify. No success rates, percentages, guarantees, "painless" or superlatives.
-- Where personal factors matter, say so and suggest talking to a qualified fertility specialist.
+- Where personal factors matter, say so and suggest talking to a qualified <<SPECIALIST>>.
 - Do not name or promote any clinic or doctor, and do not sign the answer (the reply queue adds the
   institution's disclosure line when an answer is posted).
 - Length: 60-140 words. Use the language and script of the question.
-- If a question is not really about fertility/health, give a one-line neutral answer.
+- If a question is not really about <<SPECIALTY>> or health, give a one-line neutral answer.
 Return one answer per question id.
 """
 
@@ -65,7 +65,7 @@ async def write_answers(settings: Settings, questions: list[dict[str, Any]], *,
     try:
         response = await client.beta.messages.create(
             model=settings.content_model, max_tokens=16000, betas=[FALLBACK_BETA], fallbacks="default",
-            cache_control={"type": "ephemeral"}, system=ANSWER_SYSTEM,
+            cache_control={"type": "ephemeral"}, system=for_institution(ANSWER_SYSTEM, settings),
             output_config={"effort": settings.content_effort, "format": {"type": "json_schema", "schema": SCHEMA}},
             messages=[{"role": "user", "content": "Answer these questions and return the JSON object.\n\n"
                                                   + json.dumps(payload, ensure_ascii=False, indent=2)}],
@@ -104,11 +104,14 @@ async def write_answers(settings: Settings, questions: list[dict[str, Any]], *,
 class AiAnswers:
     """Cache of written answers, keyed by answer_key. One small JSON file; memory only without a path."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None, table: Any = None) -> None:
+        self.path = None if table is not None else path
+        self.table = table  # seo_connect.db.Table
         self._lock = threading.Lock()
         self._data: dict[str, dict[str, Any]] = {}
-        if path:
+        if table is not None:
+            self._data = table.load()
+        elif path:
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 self._data = loaded if isinstance(loaded, dict) else {}
@@ -126,7 +129,9 @@ class AiAnswers:
             if len(self._data) > MAX_CACHE:
                 for k in sorted(self._data, key=lambda k: self._data[k].get("created_at", ""))[: len(self._data) - MAX_CACHE]:
                     self._data.pop(k, None)
-            if self.path:
+            if self.table is not None:
+                self.table.sync(self._data)
+            elif self.path:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")

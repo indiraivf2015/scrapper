@@ -70,3 +70,9 @@ export function describeError(detail) {
   if (Array.isArray(detail)) return detail.map((d) => d.msg?.replace(/^Value error, /, "")).filter(Boolean).join("; ");
   return null;
 }
+
+// Browser storage that belongs to a project (last searches, campaign territory, schema form…) gets the project
+// as a suffix, so switching projects never shows another brand's leftovers. Set once the project is known.
+let storageProject = "";
+export function setStorageProject(id) { storageProject = id || ""; }
+export const pkey = (key) => (storageProject ? `${key}@${storageProject}` : key);

@@ -26,7 +26,15 @@ log = logging.getLogger(__name__)
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
-SYSTEM_PROMPT = """You plan healthcare marketing content for a fertility / IVF institution in India.
+
+def for_institution(prompt: str, settings: Settings) -> str:
+    """Fill in the current project's field and specialist (prompts are shared by every project)."""
+    return (prompt.replace("<<SPECIALTY>>", getattr(settings, "specialty", None) or "healthcare")
+            .replace("<<SPECIALIST>>", getattr(settings, "specialist", None) or "doctor"))
+
+
+SYSTEM_PROMPT = """You plan healthcare marketing content for an Indian medical institution whose field is: <<SPECIALTY>>.
+Keep every idea, example and wording inside that field.
 Everything you write must comply with the NMC "Guidelines on Ethical Advertising and Public Communication
 by Hospitals/Medical Institutions and Registered Medical Practitioners", Public Notice
 No. R-13014/01/2024-Ethics dated 06-10-2026 (in force immediately). Compliance outranks creativity and
@@ -56,7 +64,7 @@ Never write (each is a RED violation):
 - AI-made likeness or voice of a real patient or doctor (7.2 b).
 - Sex-selection or gender-preference cues, including pink-vs-blue (PC-PNDT Act).
 - Soliciting egg / sperm / embryo donors or surrogates (ART Act 2021, Surrogacy Act 2021).
-- Drug or remedy "cures" for infertility (Drugs & Magic Remedies Act 1954).
+- Drug or remedy "cures" for any disease or condition (Drugs & Magic Remedies Act 1954).
 - "NMC approved" or "NMC certified".
 
 Always:
@@ -241,7 +249,7 @@ async def generate_content(settings: Settings, item: dict[str, Any], *, month: s
             betas=[FALLBACK_BETA],
             fallbacks="default",
             cache_control={"type": "ephemeral"},
-            system=SYSTEM_PROMPT,
+            system=for_institution(SYSTEM_PROMPT, settings),
             output_config={"effort": settings.content_effort,
                            "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
             messages=[{"role": "user", "content": prompt}],

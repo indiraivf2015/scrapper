@@ -3,8 +3,9 @@
     python server.py                 # http://127.0.0.1:8000
     python server.py --port 9000 --open
 
-There is no login: anyone who can reach the server can spend your API quota. It binds to
-127.0.0.1 by default. Only use --host 0.0.0.0 on a network you trust.
+Everyone signs in. Admins add accounts from the Users page; create the first admin with
+    python scripts/create_user.py --admin
+It binds to 127.0.0.1 by default; put it behind nginx with HTTPS before exposing it to a network.
 """
 
 from __future__ import annotations
@@ -14,7 +15,9 @@ from dataclasses import replace
 import asyncio
 import logging
 import os
+import json
 import re
+import uuid
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -28,39 +31,62 @@ from pydantic import BaseModel, Field, field_validator
 
 from typing import Literal
 
-from market_scraper import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_system_certificates
-from market_scraper.http import FetchError
-from market_scraper.export import keywords_to_answersocrates_xlsx, plan_to_xlsx
-from market_scraper.keywords import KeywordEngine, KeywordRequest
-from market_scraper.planner import CHANNELS, DEFAULT_CADENCE, build_calendar
-from market_scraper.aiquestions import ai_assistant_questions
-from market_scraper.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_trends
-from market_scraper.geo import TerritoryError, territory_from
-from market_scraper.regional import resolve_place
-from market_scraper.regional_research import regional_brief
-from market_scraper.trends import TrendsError, google_trends
-from market_scraper.scriptgen import ScriptGenError, generate_content
-from market_scraper.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
-from market_scraper.answer_writer import AiAnswers, answers_for
-from market_scraper.youtube_account import (PendingSignIns, YouTubeAccount, YouTubeAuthError, auth_url,
+from seo_connect import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_system_certificates
+from seo_connect.http import FetchError
+from seo_connect.export import keywords_to_answersocrates_xlsx, plan_to_xlsx
+from seo_connect.keywords import KeywordEngine, KeywordRequest
+from seo_connect.planner import CHANNELS, DEFAULT_CADENCE, build_calendar
+from seo_connect.aiquestions import ai_assistant_questions
+from seo_connect.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_trends
+from seo_connect.geo import TerritoryError, territory_from
+from seo_connect.regional import resolve_place
+from seo_connect.regional_research import regional_brief
+from seo_connect.trends import TrendsError, google_trends
+from seo_connect.siteaudit import AuditError, audit_site
+from seo_connect import db as database, regional_research, trends as trends_module
+from seo_connect.scriptgen import ScriptGenError, generate_content
+from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
+from seo_connect.answer_writer import AiAnswers, answers_for
+from seo_connect.youtube_account import (PendingSignIns, YouTubeAccount, YouTubeAuthError, auth_url,
                                             client_configured, exchange, start_loopback)
-from market_scraper.publishers import capabilities
-from market_scraper.replies import ReplyError, ReplyQueue, draft_reply
-from market_scraper.store import SearchStore
+from seo_connect.publishers import capabilities
+from seo_connect.replies import ReplyError, ReplyQueue, draft_reply
+from seo_connect.store import SearchStore
+from seo_connect.accounts import (ALL_PROJECTS, MAX_PASSWORD, SUPER_ADMIN, AccountError, LoginThrottle, Sessions,
+                                     UserStore, can_open, is_super_admin, public)
+from seo_connect import rbac
+from seo_connect.rbac import RbacStore, RoleError
+from seo_connect.storage import S3Storage, StorageError
+from seo_connect.projects import ProjectError, ProjectStore, project_settings
+from seo_connect.projects import public as project_public
+from contextvars import ContextVar
 
 UI_DIR = Path(__file__).parent / "ui"
+USERS_FILE = Path(__file__).parent / "data" / "users.json"
+SESSION_COOKIE = "ks_session"
+# Reachable without signing in: who-am-I, sign-in and first-run setup. The page and its static files hold no data.
+_PUBLIC_API = {"/api/auth/login", "/api/auth/me", "/api/auth/setup"}
+# A request that came through a reverse proxy carries one of these; first-run setup refuses it.
+_PROXY_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded")
 DATA_DIR = Path(__file__).parent / "data" / "searches"
 MANUAL_ANSWERS_FILE = Path(__file__).parent / "data" / "manual_answers.json"
 REPLIES_FILE = Path(__file__).parent / "data" / "replies.json"
 AI_ANSWERS_FILE = Path(__file__).parent / "data" / "ai_answers.json"
 YOUTUBE_ACCOUNT_FILE = Path(__file__).parent / "data" / "youtube_account.json"
+AUDITS_DIR = Path(__file__).parent / "data" / "audits"
+ROLES_FILE = Path(__file__).parent / "data" / "roles.json"
+PROJECTS_FILE = Path(__file__).parent / "data" / "projects.json"
+# The project and its settings for the request being handled (set by the middleware, read by the routes).
+CURRENT_PROJECT: ContextVar[str] = ContextVar("current_project", default="")
+CURRENT_SETTINGS: ContextVar[Settings | None] = ContextVar("current_settings", default=None)
 _HASHTAG = re.compile(r"^[0-9A-Za-z_]{1,100}$")
 _HTTP_URL = r"^https?://"
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 # Scraped content is untrusted. The page renders it as text only, and this CSP is a second line of defence.
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; "
+                               "font-src 'self' https://fonts.gstatic.com; script-src 'self'; "
                                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -170,7 +196,7 @@ class RegionalBody(BaseModel):
 
 
 class StudioKeyword(BaseModel):
-    """One Keyword Studio row, reduced to what the planner reads."""
+    """One Keyword research row, reduced to what the planner reads."""
     keyword: str = Field(min_length=1, max_length=120)
     label: str = Field("", max_length=30)
     intent: str = Field("", max_length=30)
@@ -209,16 +235,21 @@ class SocialInsights(BaseModel):
 class CampaignBody(RegionalBody):
     channel: Literal["instagram", "youtube", "facebook", "blog", "gbp", "google_ads"]
     per_week: int = Field(3, ge=1, le=7)
-    topic: str = Field("IVF and fertility care", min_length=2, max_length=80)
-    seed: str = Field("ivf", min_length=2, max_length=60)
+    topic: str | None = Field(None, min_length=2, max_length=80)  # default: the project's specialty
+    seed: str | None = Field(None, min_length=2, max_length=60)  # default: the project's first example keyword
     questions: list[str] = Field(default_factory=list, max_length=60)  # older clients; social replaces it
-    keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword Studio results
+    keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword research results
     social: SocialInsights | None = None
 
     @field_validator("questions")
     @classmethod
     def _short_questions(cls, value: list[str]) -> list[str]:
         return [q.strip()[:300] for q in value if q.strip()]
+
+
+class AuditBody(BaseModel):
+    url: str = Field(min_length=4, max_length=300)
+    max_pages: int = Field(25, ge=1, le=100)
 
 
 class TrendsBody(BaseModel):
@@ -279,18 +310,93 @@ class ReplyEditBody(BaseModel):
     reply: str = Field(max_length=3000)
 
 
+# Signed in, the account's name is recorded and these are ignored; they only matter with login turned off (tests).
+_OPTIONAL_PERSON = Field(None, min_length=2, max_length=80, pattern=r"^[^\x00-\x1f<>]+$")
+
+
 class ReplyApproveBody(BaseModel):
-    approver: str = _PERSON
+    approver: str | None = _OPTIONAL_PERSON
 
 
 class ReplyPostBody(BaseModel):
-    by: str = _PERSON
+    by: str | None = _OPTIONAL_PERSON
     confirm: Literal[True]  # explicit: the client must say it means to publish
 
 
 class ReplyMarkPostedBody(BaseModel):
-    by: str = _PERSON
+    by: str | None = _OPTIONAL_PERSON
     url: str | None = Field(None, max_length=2000, pattern=_HTTP_URL)
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD)
+
+
+class ProfileBody(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+
+
+class PasswordChangeBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=MAX_PASSWORD)
+    new_password: str = Field(min_length=1, max_length=MAX_PASSWORD)
+
+
+_ID_LIST = Field(default_factory=list, max_length=50)
+
+
+class UserCreateBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    name: str = Field(min_length=2, max_length=80)
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD)
+    roles: list[int | str] = Field(default_factory=lambda: ["marketer"], max_length=20)
+    projects: list[str] = Field(default_factory=lambda: [ALL_PROJECTS], max_length=50)
+
+
+class UserUpdateBody(BaseModel):
+    name: str | None = Field(None, min_length=2, max_length=80)
+    roles: list[int | str] | None = Field(None, max_length=20)
+    projects: list[str] | None = Field(None, max_length=50)
+    active: bool | None = None
+
+
+class RoleBody(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    description: str = Field("", max_length=500)
+    type: str | None = Field(None, max_length=30)
+    status: bool = True
+
+
+class RoleUpdateBody(BaseModel):
+    name: str | None = Field(None, min_length=2, max_length=100)
+    description: str | None = Field(None, max_length=500)
+    type: str | None = Field("__keep__", max_length=30)
+    status: bool | None = None
+
+
+class RolePermissionsBody(BaseModel):
+    page_action_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
+class ImageBody(BaseModel):
+    image: str = Field(min_length=30, max_length=7_200_000)  # data URL; 5 MB of image is ~6.7 MB as base64
+
+
+class ProjectBody(BaseModel):
+    name: str | None = Field(None, min_length=2, max_length=60)
+    brand_name: str | None = Field(None, max_length=80)
+    website: str | None = Field(None, max_length=200)
+    own_brand_terms: list[str] | str | None = None
+    competitor_terms: list[str] | str | None = None
+    color: str | None = Field(None, max_length=20)
+    specialty: str | None = Field(None, max_length=80)
+    specialist: str | None = Field(None, max_length=60)
+    sample_keywords: list[str] | str | None = None
+    meta_page_access_token: str | None = Field(None, max_length=600)
+
+
+class PasswordResetBody(BaseModel):
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD)
 
 
 class AiQuestionsBody(BaseModel):
@@ -314,21 +420,112 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                allowed_hosts: list[str] | None = None, store_dir: Path | None = None,
                manual_answers_file: Path | None = None, replies_file: Path | None = None,
                ai_answers_file: Path | None = None, youtube_account_file: Path | None = None,
-               google_transport: httpx.BaseTransport | None = None) -> FastAPI:
-    app = FastAPI(title="Market Scraper", docs_url=None, redoc_url=None, openapi_url=None)
+               google_transport: httpx.BaseTransport | None = None, users_file: Path | None = None,
+               audits_dir: Path | None = None, audit_resolve=None, db: database.Database | None = None,
+               roles_file: Path | None = None, projects_file: Path | None = None,
+               require_login: bool = True) -> FastAPI:
+    app = FastAPI(title="SEO Connect", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = allowed_hosts or ["127.0.0.1", "localhost", "[::1]", "testserver"]
     # Blocks DNS-rebinding: a malicious site can't drive this server through the browser.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     searches = asyncio.Semaphore(2)  # protects API quotas from a burst of clicks
-    store = SearchStore(store_dir)  # no directory (tests) = in memory only
-    manual = ManualAnswers(manual_answers_file)  # no file (tests) = in memory only
-    replies = ReplyQueue(settings, replies_file)  # no file (tests) = in memory only
-    ai_answers = AiAnswers(ai_answers_file)  # no file (tests) = in memory only
-    youtube = YouTubeAccount(youtube_account_file)  # channel connected from the UI
+    # PostgreSQL when connected (DB_HOST in .env), otherwise JSON files; no file (tests) = in memory only.
+    table = db.table if db is not None else (lambda name: None)
+    store = SearchStore(store_dir, table=table("searches"))
+    manual = ManualAnswers(manual_answers_file, table=table("manual_answers"))
+    projects = ProjectStore(projects_file, table=table("projects"))
+    roles = RbacStore(db if getattr(db, "supports_sql", False) else None)  # actions, pages, page_actions, roles, role_permissions, user_roles (like the marketing agent)
+    images = S3Storage(settings)
+    youtube_accounts: dict[str, YouTubeAccount] = {}
+
+    def youtube_for(project_id: str) -> YouTubeAccount:
+        """Each project connects its own channel; the default project keeps the original storage key."""
+        if project_id not in youtube_accounts:
+            is_default = project_id == projects.default_id
+            path = None
+            if youtube_account_file:
+                path = youtube_account_file if is_default else youtube_account_file.with_name(f"youtube_account.{project_id}.json")
+            youtube_accounts[project_id] = YouTubeAccount(path, table=table("settings"),
+                                                          key="youtube_account" if is_default else f"youtube_account:{project_id}")
+        return youtube_accounts[project_id]
+
+    def settings_for(project_id: str | None) -> Settings:
+        project = projects.find(project_id) or projects.find(projects.default_id)
+        if project is None:
+            return settings
+        return project_settings(settings, project, youtube_for(project["id"]).refresh_token)
+
+    def S() -> Settings:  # noqa: N802 - the current request's settings (its project's brand and accounts)
+        return CURRENT_SETTINGS.get() or settings
+
+    def P() -> str:  # noqa: N802 - the current request's project id
+        return CURRENT_PROJECT.get() or projects.default_id
+
+    def in_project(item: dict | None) -> bool:
+        """Saved before projects existed = belongs to the default project."""
+        return item is not None and (item.get("project_id") or projects.default_id) == P()
+
+    replies = ReplyQueue(settings, replies_file, table=table("replies"), settings_for=settings_for)
+    ai_answers = AiAnswers(ai_answers_file, table=table("ai_answers"))
     sign_ins = PendingSignIns()
-    if youtube.refresh_token:  # a UI-connected channel wins over YOUTUBE_OAUTH_REFRESH_TOKEN in .env
-        replies.settings = replace(settings, youtube_oauth_refresh_token=youtube.refresh_token)
     writing = asyncio.Semaphore(1)  # one batch of Claude answers at a time
+    users = UserStore(users_file, table=table("users"), rbac=roles)
+    sessions = Sessions()
+    throttle = LoginThrottle()
+    setup_lock = asyncio.Lock()
+
+    def current_user(request: Request) -> dict | None:
+        user = users.find(sessions.user_id(request.cookies.get(SESSION_COOKIE)))
+        return user if user and user["active"] else None
+
+    def actor(request: Request, typed: str | None) -> str:
+        """Who to record on a reply: the signed-in account, else (login off) the typed name."""
+        user = getattr(request.state, "user", None)
+        name = user["name"] if user else (typed or "").strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Name the person approving or posting.")
+        return name
+
+    def acting(request: Request) -> dict:
+        """The signed-in account (with login off, a stand-in that may do everything)."""
+        user = getattr(request.state, "user", None)
+        return user or {"id": "", "email": None, "roles": sorted(roles.super_admin_ids), "is_super_admin": True,
+                        "projects": [ALL_PROJECTS]}
+
+    def perms_of(user: dict | None) -> set[str]:
+        return roles.permissions(user.get("roles", [])) if user else set()
+
+    def accessible_projects(user: dict | None) -> list[dict]:
+        if not require_login or user is None:
+            return projects.list()
+        return [p for p in projects.list() if can_open(user, p["id"])]
+
+    def check_grants(request: Request, role_refs: list, project_ids: list[str]) -> None:
+        """Nobody can hand out more than they have: unknown roles/projects, Super Admin or extra permissions."""
+        me = acting(request)
+        try:
+            role_ids = roles.resolve(role_refs)
+        except RoleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        bad = [p for p in project_ids if p != ALL_PROJECTS and not projects.find(p)]
+        if bad:
+            raise HTTPException(status_code=400, detail=f"Unknown project(s): {', '.join(bad)}")
+        # projects: nobody (Super Admin included) can hand out a project they can't open themselves
+        if ALL_PROJECTS in project_ids and ALL_PROJECTS not in me.get("projects", []):
+            raise HTTPException(status_code=403, detail="You can only give access to projects you can open yourself.")
+        if any(not can_open(me, p) for p in project_ids if p != ALL_PROJECTS):
+            raise HTTPException(status_code=403, detail="You can only give access to projects you can open yourself.")
+        if is_super_admin(me):
+            return
+        if roles.is_super_admin(role_ids):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can give the Super Admin role.")
+        extra = roles.permissions(role_ids) - perms_of(me)
+        if extra:
+            raise HTTPException(status_code=403, detail="You can't give a role with permissions you don't have yourself.")
+        if ALL_PROJECTS in project_ids and ALL_PROJECTS not in me.get("projects", []):
+            raise HTTPException(status_code=403, detail="You can only give access to projects you can open yourself.")
+        if any(not can_open(me, p) for p in project_ids if p != ALL_PROJECTS):
+            raise HTTPException(status_code=403, detail="You can only give access to projects you can open yourself.")
 
     @app.middleware("http")
     async def same_origin_writes(request: Request, call_next):
@@ -351,9 +548,49 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return payload
 
     @app.middleware("http")
+    async def signed_in(request: Request, call_next):
+        """Every API call needs a signed-in, active account (runs before the same-origin check)."""
+        request.state.user = user = current_user(request)
+        path = request.url.path
+        if require_login and path.startswith("/api/") and path not in _PUBLIC_API and not user:
+            return JSONResponse({"detail": "Sign in to continue."}, status_code=401)
+        # Project: the switcher sends X-Project (browser navigations use ?project=); otherwise the first allowed one.
+        wanted = request.headers.get("x-project") or request.query_params.get("project") or ""
+        allowed = [p["id"] for p in accessible_projects(user)] if user or not require_login else []
+        if wanted and projects.find(wanted) and (not require_login or (user and can_open(user, wanted))):
+            project_id = wanted
+        elif wanted and user and projects.find(wanted) and path.startswith("/api/") and path not in _PUBLIC_API:
+            return JSONResponse({"detail": "You don't have access to this project."}, status_code=403)
+        else:
+            project_id = projects.default_id if projects.default_id in allowed or not allowed else allowed[0]
+        if require_login and user and not allowed and path.startswith("/api/") and \
+                rbac.required(request.method, path) != set() and path not in _PUBLIC_API:
+            return JSONResponse({"detail": "You haven't been given access to any project yet. Ask an admin."},
+                                status_code=403)
+        # Permission for this route (roles & permissions, same model as the marketing agent)
+        if require_login and user and path.startswith("/api/") and path not in _PUBLIC_API:
+            need = rbac.required(request.method, path)
+            if need is None:
+                return JSONResponse({"detail": "This action has no permission rule."}, status_code=403)
+            if need and not (need & perms_of(user)):
+                return JSONResponse({"detail": "You don't have permission to do this. Ask an admin to update your role."},
+                                    status_code=403)
+        request.state.project = project_id
+        project_token = CURRENT_PROJECT.set(project_id)
+        settings_token = CURRENT_SETTINGS.set(settings_for(project_id))
+        try:
+            return await call_next(request)
+        finally:
+            CURRENT_PROJECT.reset(project_token)
+            CURRENT_SETTINGS.reset(settings_token)
+
+    @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response: Response = await call_next(request)
         response.headers.update(SECURITY_HEADERS)
+        if images.configured:  # profile photos and project images are served from S3
+            response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
+                "img-src 'self' data:", f"img-src 'self' data: {images.public_base}")
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             # Revalidate on every load (cheap 304 via ETag) so an update never runs against stale JS.
             response.headers["Cache-Control"] = "no-cache"
@@ -363,18 +600,22 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def index() -> FileResponse:
         return FileResponse(UI_DIR / "index.html")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:  # browsers ask for this path on their own
+        return FileResponse(UI_DIR / "brand" / "favicon.png", media_type="image/png")
+
     @app.get("/api/platforms")
     async def platforms() -> dict:
-        availability = Aggregator(settings, transport=transport).availability()
+        availability = Aggregator(S(), transport=transport).availability()
         return {
             "platforms": [{"name": name, "available": ok, "reason": reason}
                           for name, (ok, reason) in availability.items()],
-            "defaults": {"limit": settings.default_limit, "comments": settings.default_comments,
-                         "country": settings.search_country, "language": settings.search_language},
-            "serp_configured": bool(settings.serp_provider),
-            "content_writer": bool(settings.anthropic_api_key),
-            "brand_name": settings.brand_name,
-            "reply_posting": capabilities(replies.settings),
+            "defaults": {"limit": S().default_limit, "comments": S().default_comments,
+                         "country": S().search_country, "language": S().search_language},
+            "serp_configured": bool(S().serp_provider),
+            "content_writer": bool(S().anthropic_api_key),
+            "brand_name": S().brand_name,
+            "reply_posting": capabilities(S()),
             "campaign_channels": {k: v["label"] for k, v in CAMPAIGN_CHANNELS.items()},
         }
 
@@ -384,28 +625,29 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                                  language=body.language.lower(), include_serp=body.include_serp, region=body.region)
         async with searches:
             try:
-                result = await KeywordEngine(settings, transport=transport).run(request)
+                result = await KeywordEngine(S(), transport=transport).run(request)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except FetchError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
-        search_id = store.save(result)
+        search_id = store.save({**result, "project_id": P()})
         return store.get(search_id) or result
 
     @app.get("/api/searches")
     async def list_searches() -> dict:
-        return {"searches": store.list()}
+        return {"searches": [s for s in store.list() if in_project(s)]}
 
     @app.get("/api/searches/{search_id}")
     async def get_search(search_id: str) -> dict:
         found = store.get(search_id)
+        found = found if in_project(found) else None
         if not found:
             raise HTTPException(status_code=404, detail="search not found")
         return found
 
     @app.delete("/api/searches/{search_id}", status_code=204)
     async def delete_search(search_id: str) -> Response:
-        if not store.delete(search_id):
+        if not in_project(store.get(search_id)) or not store.delete(search_id):
             raise HTTPException(status_code=404, detail="search not found")
         return Response(status_code=204)
 
@@ -413,7 +655,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def plan(body: PlanBody) -> dict:
         """Google research (with region) + YouTube research, then a channel-wise monthly calendar."""
         base = dict(country=body.country.lower(), language=body.language.lower())
-        engine = KeywordEngine(settings, transport=transport)
+        engine = KeywordEngine(S(), transport=transport)
         async with searches:
             try:
                 google = await engine.run(KeywordRequest(keyword=body.keyword, include_serp=body.include_serp,
@@ -440,7 +682,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             ev = item["event"]
             item["event"] = {k: str(ev.get(k, ""))[:200] for k in ("date", "name", "kind", "rule")}
         try:
-            return await generate_content(settings, item, month=body.month, region=body.region,
+            return await generate_content(S(), item, month=body.month, region=body.region,
                                           country=body.country, language=body.language)
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -465,7 +707,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def ai_questions(body: AiQuestionsBody) -> dict:
         """Questions people typically ask AI assistants about the keyword (estimated by Claude)."""
         try:
-            return await ai_assistant_questions(settings, body.keyword, body.country.lower(), body.region)
+            return await ai_assistant_questions(S(), body.keyword, body.country.lower(), body.region)
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -473,16 +715,95 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def trends(body: TrendsBody) -> dict:
         """Google Trends: relative interest over time, related searches and interest by region."""
         try:
-            return await google_trends(body.keywords, body.state, body.timeframe)
+            return await google_trends(body.keywords, body.state, body.timeframe, serpapi_key=S().serpapi_api_key)
         except TrendsError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------ site audit (SEO, GEO, agent readiness)
+
+    audit_table = table("audits")
+    audits: dict[str, dict] = {}  # file / memory mode only
+    if audit_table is None and audits_dir and audits_dir.is_dir():
+        for f in audits_dir.glob("*.json"):
+            try:
+                audits[f.stem] = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+    auditing = asyncio.Semaphore(1)  # one crawl at a time: polite to the site and to this server
+
+    def audit_summary(audit_id: str, a: dict) -> dict:
+        return {"id": audit_id, "site": a["site"], "audited_at": a["audited_at"], "pages_crawled": a["pages_crawled"],
+                "scores": {k: v["score"] for k, v in a["scores"].items()}, "by": a.get("by"),
+                "project_id": a.get("project_id")}
+
+    def audit_get(audit_id: str) -> dict | None:
+        if not re.fullmatch(r"[0-9a-f]{12}", audit_id):
+            return None
+        audit = audit_table.get(audit_id) if audit_table is not None else audits.get(audit_id)
+        return audit if in_project(audit) else None
+
+    @app.post("/api/audit")
+    async def run_audit(body: AuditBody, request: Request) -> dict:
+        if auditing.locked():
+            raise HTTPException(status_code=429, detail="Another audit is running. Try again in a minute.")
+        async with auditing:
+            try:
+                kwargs = {"transport": transport, "pagespeed_key": S().pagespeed_api_key}
+                if audit_resolve:
+                    kwargs["resolve"] = audit_resolve
+                result = await audit_site(body.url, body.max_pages, **kwargs)
+            except AuditError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        user = getattr(request.state, "user", None)
+        result["by"] = user["name"] if user else None
+        result["project_id"] = P()
+        audit_id = uuid.uuid4().hex[:12]
+        result["id"] = audit_id
+        if audit_table is not None:
+            await asyncio.to_thread(audit_table.put, audit_id, result, audit_summary(audit_id, result))
+        else:
+            audits[audit_id] = result
+            if audits_dir:
+                audits_dir.mkdir(parents=True, exist_ok=True)
+                (audits_dir / f"{audit_id}.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        return result
+
+    @app.get("/api/audits")
+    async def list_audits() -> dict:
+        if audit_table is not None:
+            return {"items": [m for _, m in await asyncio.to_thread(audit_table.list_meta, 500) if m and in_project(m)][:50]}
+        items = sorted((audit_summary(k, a) for k, a in audits.items() if in_project(a)), key=lambda a: -a["audited_at"])
+        return {"items": items[:50]}
+
+    @app.get("/api/audits/{audit_id}")
+    async def get_audit(audit_id: str) -> dict:
+        audit = await asyncio.to_thread(audit_get, audit_id)
+        if audit is None:
+            raise HTTPException(status_code=404, detail="Audit not found.")
+        return audit
+
+    @app.delete("/api/audits/{audit_id}", status_code=204)
+    async def delete_audit(audit_id: str) -> Response:
+        if not re.fullmatch(r"[0-9a-f]{12}", audit_id):
+            raise HTTPException(status_code=404, detail="Audit not found.")
+        if await asyncio.to_thread(audit_get, audit_id) is None:
+            raise HTTPException(status_code=404, detail="Audit not found.")
+        if audit_table is not None:
+            if not await asyncio.to_thread(audit_table.delete, audit_id):
+                raise HTTPException(status_code=404, detail="Audit not found.")
+            return Response(status_code=204)
+        if audits.pop(audit_id, None) is None:
+            raise HTTPException(status_code=404, detail="Audit not found.")
+        if audits_dir:
+            (audits_dir / f"{audit_id}.json").unlink(missing_ok=True)
+        return Response(status_code=204)
 
     @app.post("/api/regional")
     async def regional(body: RegionalBody) -> dict:
         """Live web research on a territory for one month (Claude + web search), cached 14 days."""
         territory = _territory(body.territory)
         try:
-            return await regional_brief(settings, territory, body.month, tuple(body.channels), refresh=body.refresh)
+            return await regional_brief(S(), territory, body.month, tuple(body.channels), refresh=body.refresh)
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -492,8 +813,11 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         -> Claude plan with a brief per slot. Trends and social listening are optional; a plan is never refused
         because one of them is missing."""
         territory = _territory(body.territory)
+        project = projects.find(P()) or {}
+        body.topic = body.topic or S().specialty
+        body.seed = body.seed or next(iter(project.get("sample_keywords") or []), None) or body.topic.split()[0].lower()
         try:
-            regional_result = await regional_brief(settings, territory, body.month, tuple(body.channels))
+            regional_result = await regional_brief(S(), territory, body.month, tuple(body.channels))
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if body.keywords:
@@ -504,15 +828,16 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             source = "youtube" if body.channel == "youtube" else "google"
             async with searches:
                 try:
-                    research = await KeywordEngine(settings, transport=transport).run(KeywordRequest(
+                    research = await KeywordEngine(S(), transport=transport).run(KeywordRequest(
                         keyword=body.seed, source=source, country="in", language="en",
                         region=place if place and re.match(r"^[A-Za-z][A-Za-z0-9 .&'-]*$", place) else None))
                 except (ValueError, FetchError) as exc:
                     research = {"keywords": [], "warnings": [str(exc)]}
             keywords = research.get("keywords", [])
-        trends_result, trends_error = await campaign_trends(keywords, territory.state, body.seed, transport=transport)
+        trends_result, trends_error = await campaign_trends(keywords, territory.state, body.seed, transport=transport,
+                                                            serpapi_key=S().serpapi_api_key)
         try:
-            result = await build_campaign(settings, territory, body.month, body.channel, body.per_week,
+            result = await build_campaign(S(), territory, body.month, body.channel, body.per_week,
                                           regional_result, keywords, body.questions, body.topic,
                                           keyword_origin=origin, trends=trends_result, trends_error=trends_error,
                                           social=body.social.model_dump() if body.social else None)
@@ -546,7 +871,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                                 hashtags=tuple(body.hashtags), geo_location=geo, time_range=body.time_range)
         async with searches:
             try:
-                result = await Aggregator(settings, transport=transport).run(request, body.platforms)
+                result = await Aggregator(S(), transport=transport).run(request, body.platforms)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         return with_manual_answers(result)
@@ -567,12 +892,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         try:
             if body.generate:
                 async with writing:
-                    found = await answers_for(settings, ai_answers, items, generate=True, refresh=body.refresh)
+                    found = await answers_for(S(), ai_answers, items, generate=True, refresh=body.refresh)
             else:
-                found = await answers_for(settings, ai_answers, items, generate=False)
+                found = await answers_for(S(), ai_answers, items, generate=False)
         except ScriptGenError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return {"answers": found, "writer": bool(settings.anthropic_api_key)}
+        return {"answers": found, "writer": bool(S().anthropic_api_key)}
 
     # ------------------------------------------------------------ YouTube account (connect from the UI)
 
@@ -581,31 +906,31 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         pending = sign_ins.take(query.get("state", ""))
         if not pending:
             return "/?youtube=expired#replies"
-        redirect, return_to = pending
+        redirect, return_to, project_id = pending
         if query.get("error") or not query.get("code"):
             return f"{return_to}/?youtube=cancelled#replies"
         try:
-            got = exchange(settings, query["code"], redirect, transport=google_transport)
+            got = exchange(S(), query["code"], redirect, transport=google_transport)
         except YouTubeAuthError as exc:
             logging.getLogger("server").warning("YouTube connect failed: %s", exc)
             return f"{return_to}/?youtube=failed#replies"
-        youtube.save(got["refresh_token"], got["email"])
-        replies.settings = replace(replies.settings, youtube_oauth_refresh_token=got["refresh_token"])
+        youtube_for(project_id or projects.default_id).save(got["refresh_token"], got["email"])
         return f"{return_to}/?youtube=connected#replies"
 
     @app.get("/api/youtube/account")
     async def youtube_account() -> dict:
-        connected_in_env = bool(settings.youtube_oauth_refresh_token) and not youtube.refresh_token
-        return {**youtube.status(), "connected": bool(replies.settings.youtube_oauth_refresh_token),
-                "source": "env" if connected_in_env else "app", "client_configured": client_configured(settings)}
+        youtube = youtube_for(P())
+        connected_in_env = bool(S().youtube_oauth_refresh_token) and not youtube.refresh_token
+        return {**youtube.status(), "connected": bool(S().youtube_oauth_refresh_token),
+                "source": "env" if connected_in_env else "app", "client_configured": client_configured(S())}
 
     @app.get("/api/youtube/connect", include_in_schema=False)
     async def youtube_connect(request: Request) -> Response:
-        if not client_configured(settings):
+        if not client_configured(S()):
             return RedirectResponse("/?youtube=no-client#replies", status_code=303)
         base = str(request.base_url).rstrip("/")
         own_callback = f"{base}/api/youtube/callback"
-        redirect = settings.youtube_oauth_redirect_url or own_callback
+        redirect = S().youtube_oauth_redirect_url or own_callback
         cb, own = urlsplit(redirect), urlsplit(own_callback)
         if (cb.hostname, cb.port) != (own.hostname, own.port) or cb.path != own.path:
             if cb.hostname not in ("localhost", "127.0.0.1") or cb.scheme != "http":
@@ -614,8 +939,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                 start_loopback(redirect, finish_youtube)
             except YouTubeAuthError:
                 return RedirectResponse("/?youtube=port-busy#replies", status_code=303)
-        state = sign_ins.new(redirect, base)
-        return RedirectResponse(auth_url(settings, redirect, state), status_code=303)
+        state = sign_ins.new(redirect, base, P())
+        return RedirectResponse(auth_url(S(), redirect, state), status_code=303)
 
     @app.get("/api/youtube/callback", include_in_schema=False)
     async def youtube_callback(request: Request) -> Response:
@@ -624,14 +949,324 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     @app.delete("/api/youtube/account", status_code=204)
     async def youtube_disconnect() -> Response:
-        youtube.clear()
-        replies.settings = replace(replies.settings, youtube_oauth_refresh_token=settings.youtube_oauth_refresh_token)
+        youtube_for(P()).clear()
+        return Response(status_code=204)
+
+    # ------------------------------------------------------------ sign-in and accounts
+
+    def account_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Account not found.") from exc
+        except AccountError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def is_https(request: Request) -> bool:
+        return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+    def on_server_machine(request: Request) -> bool:
+        """Opened on the server itself (not through nginx): only then may the first admin be created in the browser."""
+        host = request.client.host if request.client else ""
+        return host in _LOOPBACK and not any(h in request.headers for h in _PROXY_HEADERS)
+
+    def start_session(request: Request, response: Response, user: dict) -> None:
+        sessions.revoke(request.cookies.get(SESSION_COOKIE))
+        response.set_cookie(SESSION_COOKIE, sessions.create(user["id"]), max_age=sessions.lifetime, httponly=True,
+                            samesite="lax", secure=is_https(request), path="/")
+
+    @app.post("/api/auth/login")
+    async def login(body: LoginBody, request: Request, response: Response) -> dict:
+        wait = throttle.locked_for(body.email)
+        if wait:
+            raise HTTPException(status_code=429, detail=f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes.")
+        if not users.count():
+            raise HTTPException(status_code=409, detail="No accounts exist yet. Open SEO Connect on the server "
+                                                        "(http://127.0.0.1:8000) to create the first admin, or run: "
+                                                        "python scripts/create_user.py --admin")
+        user = await asyncio.to_thread(users.authenticate, body.email, body.password)  # scrypt is slow on purpose
+        if not user:
+            throttle.failed(body.email)
+            raise HTTPException(status_code=401, detail="Wrong email or password, or the account is disabled.")
+        throttle.succeeded(body.email)
+        start_session(request, response, user)
+        return {"user": public(user)}
+
+    @app.post("/api/auth/setup")
+    async def first_admin(body: UserCreateBody, request: Request, response: Response) -> dict:
+        """First run only: create the first admin from a browser on the server machine, and sign them in."""
+        if not on_server_machine(request):
+            raise HTTPException(status_code=403, detail="The first admin can only be created on the server itself. "
+                                                        "Run: python scripts/create_user.py --admin")
+        async with setup_lock:  # two tabs submitting at once must not both become the "first" admin
+            if users.count():
+                raise HTTPException(status_code=409, detail="Setup is already done. Sign in instead.")
+            user = await asyncio.to_thread(account_call, users.create, email=body.email, name=body.name,
+                                           password=body.password, roles=[SUPER_ADMIN], projects=[ALL_PROJECTS],
+                                           created_by="first-run setup")
+        start_session(request, response, user)
+        return {"user": public(user)}
+
+    @app.post("/api/auth/logout", status_code=204)
+    async def logout(request: Request) -> Response:
+        sessions.revoke(request.cookies.get(SESSION_COOKIE))
+        response = Response(status_code=204)
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
+
+    @app.get("/api/auth/me")
+    async def me(request: Request) -> dict:
+        user = request.state.user
+        setup = require_login and not user and not users.count()
+        mine = accessible_projects(user) if user or not require_login else []
+        return {"user": public(user) if user else None, "login_required": require_login,
+                "setup_needed": setup, "setup_here": setup and on_server_machine(request),
+                "permissions": sorted(perms_of(user)) if user else (list(rbac.ALL_TAGS) if not require_login else []),
+                "role_names": [roles.get(r)["name"] for r in (user or {}).get("roles", []) if roles.exists(r)],
+                "uploads": images.configured,
+                "projects": [project_public(p) for p in mine], "project": request.state.project if mine else None}
+
+    @app.put("/api/auth/me")
+    async def update_me(body: ProfileBody, request: Request) -> dict:
+        user = request.state.user
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
+        return {"user": public(account_call(users.update, user["id"], acting_id=user["id"], name=body.name))}
+
+    @app.post("/api/auth/password", status_code=204)
+    async def change_password(body: PasswordChangeBody, request: Request) -> Response:
+        user = request.state.user
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
+        await asyncio.to_thread(account_call, users.change_own_password, user["id"], body.current_password,
+                                body.new_password)
+        sessions.revoke_user(user["id"], keep=request.cookies.get(SESSION_COOKIE))  # sign out other browsers
+        return Response(status_code=204)
+
+    @app.get("/api/users")
+    async def list_users(request: Request) -> dict:
+        return {"items": users.list()}
+
+    @app.post("/api/users")
+    async def create_user(body: UserCreateBody, request: Request) -> dict:
+        admin = acting(request)
+        check_grants(request, body.roles, body.projects)
+        user = await asyncio.to_thread(account_call, users.create, email=body.email, name=body.name,
+                                       password=body.password, roles=body.roles, projects=body.projects,
+                                       created_by=admin.get("email"))
+        return public(user)
+
+    @app.patch("/api/users/{user_id}")
+    async def update_user(user_id: str, body: UserUpdateBody, request: Request) -> dict:
+        admin = acting(request)
+        target = account_call(users.get, user_id)
+        if not is_super_admin(admin) and is_super_admin(target):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can change a Super Admin's account.")
+        check_grants(request, body.roles or [], body.projects or [])
+        user = account_call(users.update, user_id, acting_id=admin["id"], name=body.name, roles=body.roles,
+                            projects=body.projects, active=body.active)
+        if not user["active"]:
+            sessions.revoke_user(user_id)
+        return public(user)
+
+    @app.post("/api/users/{user_id}/password", status_code=204)
+    async def reset_password(user_id: str, body: PasswordResetBody, request: Request) -> Response:
+        if not is_super_admin(acting(request)) and is_super_admin(account_call(users.get, user_id)):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can reset a Super Admin's password.")
+        await asyncio.to_thread(account_call, users.set_password, user_id, body.password)
+        sessions.revoke_user(user_id)
+        return Response(status_code=204)
+
+    @app.delete("/api/users/{user_id}", status_code=204)
+    async def delete_user(user_id: str, request: Request) -> Response:
+        admin = acting(request)
+        if not is_super_admin(admin) and is_super_admin(account_call(users.get, user_id)):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can delete a Super Admin.")
+        account_call(users.delete, user_id, acting_id=admin["id"])
+        sessions.revoke_user(user_id)
+        return Response(status_code=204)
+
+    # ------------------------------------------------------------ roles & permissions (marketing-agent model)
+
+    def role_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (KeyError, ValueError) as exc:
+            if isinstance(exc, RoleError):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Role not found.") from exc
+
+    def role_id(raw: str) -> int:
+        if not raw.isdigit() or not roles.exists(int(raw)):
+            raise HTTPException(status_code=404, detail="Role not found.")
+        return int(raw)
+
+    @app.get("/api/rbac")
+    async def rbac_catalog() -> dict:
+        return {"pages": roles.catalog(), "actions": rbac.ACTIONS, "modules": rbac.MODULES,
+                "types": list(rbac.ROLE_TYPES), "roles": roles.list_roles()}
+
+    @app.get("/api/roles")
+    async def list_roles() -> dict:
+        return {"items": roles.list_roles()}
+
+    @app.post("/api/roles")
+    async def create_role(body: RoleBody, request: Request) -> dict:
+        if body.type == rbac.SUPER_ADMIN_TYPE and not is_super_admin(acting(request)):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can create a Super Admin role.")
+        return role_call(roles.create_role, name=body.name, description=body.description, rtype=body.type,
+                         status=body.status, by=acting(request).get("email"))
+
+    @app.patch("/api/roles/{raw_id}")
+    async def update_role(raw_id: str, body: RoleUpdateBody, request: Request) -> dict:
+        rid = role_id(raw_id)
+        touches_super = body.type == rbac.SUPER_ADMIN_TYPE or rid in roles.super_admin_ids
+        if touches_super and not is_super_admin(acting(request)):
+            raise HTTPException(status_code=403, detail="Only a Super Admin can change a Super Admin role.")
+        return role_call(roles.update_role, rid, name=body.name, description=body.description, rtype=body.type,
+                         status=body.status, by=acting(request).get("email"))
+
+    @app.get("/api/roles/{raw_id}/permissions")
+    async def role_permissions(raw_id: str) -> dict:
+        rid = role_id(raw_id)
+        return {"role": roles.role_view(roles.get(rid)), "pages": roles.catalog(),
+                "granted": sorted(roles.role_permissions.get(rid, set()))}
+
+    @app.put("/api/roles/{raw_id}/permissions")
+    async def save_role_permissions(raw_id: str, body: RolePermissionsBody, request: Request) -> dict:
+        rid = role_id(raw_id)
+        me = acting(request)
+        if require_login and not is_super_admin(me):
+            wanted = {roles.tag_of(i) for i in body.page_action_ids} - {None}
+            if wanted - perms_of(me):
+                raise HTTPException(status_code=403, detail="You can't grant permissions you don't have yourself.")
+        return role_call(roles.set_role_permissions, rid, body.page_action_ids, by=me.get("email"))
+
+    @app.delete("/api/roles/{raw_id}", status_code=204)
+    async def delete_role(raw_id: str) -> Response:
+        role_call(roles.delete_role, role_id(raw_id))
+        return Response(status_code=204)
+
+    # ------------------------------------------------------------ profile photo + project image (S3)
+
+    def upload(folder: str, name: str, data_url: str) -> str:
+        try:
+            return images.upload_image(folder, name, data_url)
+        except StorageError as exc:
+            raise HTTPException(status_code=400 if images.configured else 503, detail=str(exc)) from exc
+
+    @app.post("/api/auth/me/avatar")
+    async def upload_avatar(body: ImageBody, request: Request) -> dict:
+        user = request.state.user
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
+        url = await asyncio.to_thread(upload, f"users/{user['id']}", "avatar", body.image)
+        old = user.get("image")
+        updated = account_call(users.set_image, user["id"], url)
+        await asyncio.to_thread(images.delete_url, old)
+        return {"user": public(updated)}
+
+    @app.delete("/api/auth/me/avatar")
+    async def remove_avatar(request: Request) -> dict:
+        user = request.state.user
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to continue.")
+        old = user.get("image")
+        updated = account_call(users.set_image, user["id"], None)
+        await asyncio.to_thread(images.delete_url, old)
+        return {"user": public(updated)}
+
+    # ------------------------------------------------------------ projects
+
+    def project_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Project not found.") from exc
+        except ProjectError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def project_view(project: dict) -> dict:
+        yt = youtube_for(project["id"]).status()
+        cfg = settings_for(project["id"])
+        return {**project_public(project), "youtube": {"connected": bool(cfg.youtube_oauth_refresh_token),
+                                                         "email": yt.get("email")},
+                "posting": capabilities(cfg)}
+
+    def items_in(project_id: str) -> int:
+        owner = lambda x: (x.get("project_id") or projects.default_id) == project_id  # noqa: E731
+        audits_n = (sum(1 for _, m in audit_table.list_meta(5000) if m and owner(m)) if audit_table is not None
+                    else sum(1 for a in audits.values() if owner(a)))
+        return (sum(1 for s in store.list() if owner(s)) + len(replies.list(project_id, projects.default_id)) + audits_n)
+
+    @app.get("/api/projects")
+    async def list_projects(request: Request) -> dict:
+        user = getattr(request.state, "user", None)
+        mine = accessible_projects(user)
+        return {"items": [project_view(p) for p in mine], "current": request.state.project if mine else None}
+
+    @app.get("/api/projects/{project_id}")
+    async def get_project(project_id: str, request: Request) -> dict:
+        user = getattr(request.state, "user", None)
+        if require_login and not can_open(user, project_id):
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return project_view(project_call(projects.get, project_id))
+
+    @app.post("/api/projects")
+    async def create_project(body: ProjectBody, request: Request) -> dict:
+        if not body.name:
+            raise HTTPException(status_code=422, detail="Give the project a name.")
+        me = acting(request)
+        project = project_call(projects.create, body.model_dump(exclude_none=True), by=me.get("email"))
+        if require_login and me.get("id") and not can_open(me, project["id"]):  # the creator can always open what they made
+            account_call(users.update, me["id"], projects=[*me.get("projects", []), project["id"]], acting_id=me["id"])
+        return project_view(project)
+
+    @app.patch("/api/projects/{project_id}")
+    async def update_project(project_id: str, body: ProjectBody, request: Request) -> dict:
+        user = getattr(request.state, "user", None)
+        if require_login and not can_open(user, project_id):
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return project_view(project_call(projects.update, project_id, body.model_dump(exclude_none=True)))
+
+    @app.post("/api/projects/{project_id}/image")
+    async def upload_project_image(project_id: str, body: ImageBody, request: Request) -> dict:
+        user = getattr(request.state, "user", None)
+        if require_login and not can_open(user, project_id):
+            raise HTTPException(status_code=404, detail="Project not found.")
+        project = project_call(projects.get, project_id)
+        url = await asyncio.to_thread(upload, f"projects/{project_id}", "image", body.image)
+        old = project.get("image")
+        updated = project_call(projects.set_image, project_id, url)
+        await asyncio.to_thread(images.delete_url, old)
+        return project_view(updated)
+
+    @app.delete("/api/projects/{project_id}/image")
+    async def remove_project_image(project_id: str, request: Request) -> dict:
+        user = getattr(request.state, "user", None)
+        if require_login and not can_open(user, project_id):
+            raise HTTPException(status_code=404, detail="Project not found.")
+        project = project_call(projects.get, project_id)
+        old = project.get("image")
+        updated = project_call(projects.set_image, project_id, None)
+        await asyncio.to_thread(images.delete_url, old)
+        return project_view(updated)
+
+    @app.delete("/api/projects/{project_id}", status_code=204)
+    async def delete_project(project_id: str, request: Request) -> Response:
+        user = getattr(request.state, "user", None)
+        if require_login and not can_open(user, project_id):
+            raise HTTPException(status_code=404, detail="Project not found.")
+        project_call(projects.delete, project_id, items_in(project_id))
+        youtube_for(project_id).clear()
         return Response(status_code=204)
 
     # ------------------------------------------------------------ reply queue (ORM)
 
     def reply_call(fn, *args):
         try:
+            if args and fn is not replies.add and replies.project_of(args[0], projects.default_id) != P():
+                raise KeyError(args[0])  # another project's reply: as if it didn't exist
             return fn(*args)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Reply not found.") from exc
@@ -640,12 +1275,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     @app.get("/api/replies")
     async def list_replies() -> dict:
-        return {"items": replies.list(), "capabilities": capabilities(replies.settings), "brand_name": settings.brand_name,
-                "daily_limit": settings.reply_daily_limit, "drafting": bool(settings.anthropic_api_key)}
+        return {"items": replies.list(P(), projects.default_id), "capabilities": capabilities(S()), "brand_name": S().brand_name,
+                "daily_limit": S().reply_daily_limit, "drafting": bool(S().anthropic_api_key)}
 
     @app.post("/api/replies")
     async def add_reply(body: ReplyAddBody) -> dict:
-        return replies.add(question=body.question, platform=body.platform, record_type=body.record_type,
+        return replies.add(project_id=P(), question=body.question, platform=body.platform, record_type=body.record_type,
                            source_url=body.source_url, graph_id=body.graph_id, context=body.context,
                            reply=body.reply)
 
@@ -653,7 +1288,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def draft_reply_route(item_id: str) -> dict:
         item = reply_call(replies.get, item_id)
         try:
-            drafted = await draft_reply(settings, item)
+            drafted = await draft_reply(S(), item)
         except ScriptGenError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return reply_call(replies.set_draft, item_id, drafted)
@@ -663,21 +1298,23 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return reply_call(replies.edit, item_id, body.reply)
 
     @app.post("/api/replies/{item_id}/approve")
-    async def approve_reply(item_id: str, body: ReplyApproveBody) -> dict:
-        return reply_call(replies.approve, item_id, body.approver.strip())
+    async def approve_reply(item_id: str, body: ReplyApproveBody, request: Request) -> dict:
+        return reply_call(replies.approve, item_id, actor(request, body.approver))
 
     @app.post("/api/replies/{item_id}/post")
-    async def post_reply(item_id: str, body: ReplyPostBody) -> dict:
+    async def post_reply(item_id: str, body: ReplyPostBody, request: Request) -> dict:
         try:
-            return await replies.post(item_id, body.by.strip(), transport=transport)
+            if replies.project_of(item_id, projects.default_id) != P():
+                raise KeyError(item_id)
+            return await replies.post(item_id, actor(request, body.by), transport=transport)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Reply not found.") from exc
         except ReplyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/replies/{item_id}/mark-posted")
-    async def mark_reply_posted(item_id: str, body: ReplyMarkPostedBody) -> dict:
-        return reply_call(replies.mark_posted, item_id, body.url, body.by.strip())
+    async def mark_reply_posted(item_id: str, body: ReplyMarkPostedBody, request: Request) -> dict:
+        return reply_call(replies.mark_posted, item_id, body.url, actor(request, body.by))
 
     @app.delete("/api/replies/{item_id}", status_code=204)
     async def delete_reply(item_id: str) -> Response:
@@ -689,7 +1326,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run the Market Scraper web UI.")
+    parser = argparse.ArgumentParser(description="Run the SEO Connect web UI.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--env-file", default=".env")
@@ -708,17 +1345,32 @@ def main() -> None:
     if extra_hosts:
         allowed = ["127.0.0.1", "localhost", "[::1]", *extra_hosts]
     if args.host not in _LOOPBACK:
-        logging.warning("Listening on %s with no authentication. Anyone on this network can use your API keys.",
-                        args.host)
+        logging.warning("Listening on %s over plain HTTP. Passwords cross the network unencrypted unless nginx "
+                        "terminates HTTPS in front of this server.", args.host)
         allowed = ["*"]
 
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}"
-    print(f"Keyword Studio UI: {url}")
+    settings = Settings.from_env(args.env_file)
+    try:
+        db = database.connect(settings)
+    except Exception as exc:  # noqa: BLE001 - startup: explain, don't dump a traceback with connection details
+        raise SystemExit(f"Can't reach the database {settings.db_name} at {settings.db_host}:{settings.db_port} "
+                         f"({type(exc).__name__}). If it is the UAT server, check the SSH tunnel on port "
+                         f"{settings.db_port} is running, or remove DB_HOST from .env to use local files.") from None
+    if db is not None:
+        trends_module.CACHE_TABLE = regional_research.CACHE_TABLE = db.table("cache")
+        print(f"Database: PostgreSQL {settings.db_name} at {settings.db_host}:{settings.db_port}")
+    else:
+        print("Database: none (DB_HOST not set) - using JSON files in data/")
+    print(f"SEO Connect: {url}")
+    if not UserStore(USERS_FILE, table=db.table("users") if db else None).count():
+        print("No accounts yet. Open the page on this machine to create the first admin.")
     if args.open:
         webbrowser.open(url)
-    uvicorn.run(create_app(Settings.from_env(args.env_file), allowed_hosts=allowed, store_dir=DATA_DIR,
+    uvicorn.run(create_app(settings, allowed_hosts=allowed, store_dir=DATA_DIR, db=db,
                            manual_answers_file=MANUAL_ANSWERS_FILE, replies_file=REPLIES_FILE,
-                           ai_answers_file=AI_ANSWERS_FILE, youtube_account_file=YOUTUBE_ACCOUNT_FILE),
+                           ai_answers_file=AI_ANSWERS_FILE, youtube_account_file=YOUTUBE_ACCOUNT_FILE,
+                           users_file=USERS_FILE, audits_dir=AUDITS_DIR, roles_file=ROLES_FILE, projects_file=PROJECTS_FILE),
                 host=args.host, port=args.port, log_level="warning")
 
 

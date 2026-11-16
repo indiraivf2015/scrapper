@@ -9,10 +9,10 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from market_scraper import Aggregator, SearchRequest, Settings
-from market_scraper.http import API_USER_AGENT, FetchError, HttpClient, ProxyPool
-from market_scraper.serp import parse_serpapi, parse_serper
-from market_scraper.sources.quora import parse_qapage
+from seo_connect import Aggregator, SearchRequest, Settings
+from seo_connect.http import API_USER_AGENT, FetchError, HttpClient, ProxyPool
+from seo_connect.serp import parse_serpapi, parse_serper
+from seo_connect.sources.quora import parse_qapage
 
 BASE = Settings(max_retries=3, backoff_base=0.001, backoff_max=0.01, requests_per_second_per_host=0)
 
@@ -286,7 +286,7 @@ def test_manual_answers_are_saved_and_attached_to_later_searches(tmp_path):
         return httpx.Response(403, text="blocked")  # the Quora page itself is unreadable
 
     store = tmp_path / "manual.json"
-    app = create_app(replace(BASE, serper_api_key="k"), transport=httpx.MockTransport(handler),
+    app = create_app(replace(BASE, serper_api_key="k"), require_login=False, transport=httpx.MockTransport(handler),
                      allowed_hosts=["testserver"], manual_answers_file=store)
     with TestClient(app) as client:
         body = {"query": "ivf", "platforms": ["quora"], "limit": 3, "comments": 0}
@@ -322,7 +322,7 @@ def test_scan_location_localises_google_and_reaches_every_query():
             return httpx.Response(200, json={"organic": []})
         return fake_platforms(request)
 
-    app = create_app(replace(BASE, serper_api_key="k"), transport=httpx.MockTransport(handler),
+    app = create_app(replace(BASE, serper_api_key="k"), require_login=False, transport=httpx.MockTransport(handler),
                      allowed_hosts=["testserver"])
     with TestClient(app) as client:
         r = client.post("/api/search", json={"query": "ivf", "platforms": ["google", "quora"],

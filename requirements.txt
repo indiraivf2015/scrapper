@@ -9,6 +9,8 @@ uvicorn>=0.29
 openpyxl>=3.1
 anthropic>=2.4,<3  # campaign planner, regional research, briefs
 truststore>=0.10  # trust the OS certificate store (corporate HTTPS inspection)
+psycopg[binary]>=3.2,<4  # PostgreSQL storage (optional: only used when DB_HOST is set in .env)
+boto3>=1.34  # profile photos / project images on AWS S3 (optional: only used when AWS_BUCKET_NAME is set)
 
 # Optional: headless browser for Quora pages (PLAYWRIGHT_ENABLED=true)
 # playwright>=1.47

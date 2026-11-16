@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from market_scraper import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_system_certificates
+from seo_connect import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_system_certificates
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

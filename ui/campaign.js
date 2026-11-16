@@ -1,10 +1,11 @@
 // Indira campaigns > Campaign planner: territory + channel + month -> regional research -> calendar with briefs.
 
-import { $, describeError, download, el, link, slug, toCsv } from "./common.js";
+import { $, describeError, download, el, link, pkey, slug, toCsv } from "./common.js";
 import { studioKeywords } from "./keywords.js";
+import { projectHints } from "./auth.js";
 
-const SOCIAL_KEY = "market-scraper:social-insights";
-const PREFS_KEY = "market-scraper:campaign";
+const SOCIAL_KEY = "seo-connect:social-insights";
+const PREFS_KEY = "seo-connect:campaign";
 const CHANNELS = [
   { id: "instagram", label: "Instagram", perWeek: 4 },
   { id: "youtube", label: "YouTube", perWeek: 2 },
@@ -103,12 +104,12 @@ function updateSummary() {
 }
 
 function loadPrefs() {
-  try { return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"); } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem(pkey(PREFS_KEY)) || "{}"); } catch { return {}; }
 }
 
 function savePrefs() {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify({ territory: territory(), channel: $("cp-channel").value,
+    localStorage.setItem(pkey(PREFS_KEY), JSON.stringify({ territory: territory(), channel: $("cp-channel").value,
                                                      perWeek: $("cp-per-week").value }));
   } catch { /* storage unavailable */ }
 }
@@ -129,12 +130,12 @@ export function saveSocialInsights(payload) {
                  positive: overall.positive || 0, neutral: overall.neutral || 0, negative: overall.negative || 0 },
   };
   if (!saved.query) return;
-  try { localStorage.setItem(SOCIAL_KEY, JSON.stringify(saved)); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(pkey(SOCIAL_KEY), JSON.stringify(saved)); } catch { /* storage unavailable */ }
 }
 
 function socialInsights() {
   try {
-    const s = JSON.parse(localStorage.getItem(SOCIAL_KEY) || "null");
+    const s = JSON.parse(localStorage.getItem(pkey(SOCIAL_KEY)) || "null");
     return s?.query && (s.open_queries?.length || s.pain_points?.length || s.trending_topics?.length) ? s : null;
   } catch { return null; }
 }
@@ -153,9 +154,9 @@ function ago(iso) {
 // The Studio search was for one free-text place; warn when it isn't part of the campaign territory.
 function studioMismatch(studio, t) {
   const places = [t.village, t.subdistrict, t.district, t.state].filter(Boolean).map((p) => p.toLowerCase());
-  if (!studio.region) return places.length ? `The Keyword Studio search was for all of India, not ${territoryLabel(t)}.` : "";
+  if (!studio.region) return places.length ? `The Keyword research search was for all of India, not ${territoryLabel(t)}.` : "";
   return places.includes(studio.region.toLowerCase()) ? ""
-    : `The Keyword Studio search was for ${studio.region}, not ${territoryLabel(t)}. Untick it to search this territory instead.`;
+    : `The Keyword research search was for ${studio.region}, not ${territoryLabel(t)}. Untick it to search this territory instead.`;
 }
 
 export function refreshSources() {
@@ -211,7 +212,7 @@ async function run() {
     const social = $("cp-use-social").checked ? socialInsights() : null;
     st.result = await post("/api/campaign", {
       ...base, channel, per_week: Number($("cp-per-week").value) || 3,
-      topic: $("cp-topic").value.trim() || "IVF and fertility care", seed: $("cp-seed").value.trim() || "ivf",
+      topic: $("cp-topic").value.trim() || projectHints().specialty, seed: $("cp-seed").value.trim() || projectHints().kw,
       keywords: studio ? studio.keywords.slice(0, 300) : [],
       social: social ? {
         query: social.query, run_at: social.run_at, sentiment: social.sentiment,
@@ -276,7 +277,7 @@ function renderCampaign(r) {
   const p = r.plan;
   $("cp-result").hidden = false;
   $("cp-title").textContent = `${r.channel_label} · ${r.territory.label} · ${monthName(r.month)}`;
-  $("cp-sub").textContent = `${p.items.length} slots${p.ad_groups.length ? ` · ${p.ad_groups.length} ad groups` : ""} · built from keyword research, Google Trends, social listening and regional research`;
+  $("cp-plan-sub").textContent = `${p.items.length} slots${p.ad_groups.length ? ` · ${p.ad_groups.length} ad groups` : ""} · built from keyword research, Google Trends, social listening and regional research`;
   $("cp-data-used").textContent = dataUsedLine(r.data_used);
   const s = p.strategy;
   const checks = [...r.auto_check.map((h) => `“${h.match}”: ${h.issue} (Cl. ${h.clause}). ${h.context}`),
@@ -311,7 +312,7 @@ function renderCampaign(r) {
 function dataUsedLine(d) {
   if (!d) return "";
   const parts = [
-    `Data used: ${d.keywords} keywords (${d.keyword_origin === "studio" ? "Keyword Studio" : "automatic search"})`,
+    `Data used: ${d.keywords} keywords (${d.keyword_origin === "studio" ? "Keyword research" : "automatic search"})`,
     d.trends ? `Google Trends for ${d.trends} keywords${d.trends_geo ? ` (${d.trends_geo})` : ""}` : `no Google Trends (${d.trends_error || "no data"})`,
     d.social_run ? `social listening “${d.social_run}”: ${d.social_questions} questions, ${d.pain_points} pain points, ${d.trending_topics} topics`
       : "no social listening",

@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from market_scraper import Settings
-from market_scraper.scriptgen import ScriptGenError, build_request, generate_content
+from seo_connect import Settings
+from seo_connect.scriptgen import ScriptGenError, build_request, generate_content
 
 ITEM = {"date": "2026-12-08", "channel": "instagram", "channel_label": "Instagram", "format": "Reel",
         "keyword": "ivf success rate in kolkata", "title": "What Affects IVF Outcomes?", "intent": "informational",
@@ -71,8 +71,8 @@ def test_clean_copy_stays_green_and_errors_are_user_facing():
 
 
 def test_ai_assistant_questions_are_labelled_estimated_and_exported():
-    from market_scraper.aiquestions import ai_assistant_questions
-    from market_scraper.export import answersocrates_rows
+    from seo_connect.aiquestions import ai_assistant_questions
+    from seo_connect.export import answersocrates_rows
 
     payload = {"questions": [
         {"question": "I'm 38, is IVF still worth trying?", "stage": "exploring", "label": "TOFU", "why_people_ask": "age"},

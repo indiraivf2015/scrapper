@@ -3,6 +3,9 @@
 This uses the same JSON endpoints the trends.google.com page calls. It is unofficial: Google rate-limits
 it (HTTP 429) and can change it without notice, so every failure becomes a readable TrendsError.
 Values are relative (0-100, peak = 100 within the chosen place and period), not search counts.
+
+When trends.google.com is blocked (a corporate web filter such as Zscaler answers HTTP 403) and a SerpApi key is
+configured, the same data comes from SerpApi's official Google Trends API instead (about 1 credit per data type).
 """
 
 from __future__ import annotations
@@ -34,11 +37,20 @@ _HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "trends"
 CACHE_SECONDS = 12 * 3600
+CACHE_TABLE = None  # seo_connect.db.Table("cache"), set by the server when PostgreSQL is configured
 RETRY_DELAYS = (5.0, 20.0)  # polite waits after HTTP 429, unless Google sends Retry-After
+
+
+SERPAPI_URL = "https://serpapi.com/search.json"
+SERPAPI_RELATED_MAX = 3  # related queries cost 1 SerpApi credit per keyword: only the first few
 
 
 class TrendsError(RuntimeError):
     pass
+
+
+class TrendsBlocked(TrendsError):
+    """trends.google.com refused us (blocked network or Google's own block): worth trying SerpApi."""
 
 
 def geo_code(state: str | None) -> str:
@@ -61,21 +73,60 @@ async def _get(client: httpx.AsyncClient, path: str, params: dict[str, Any]) -> 
             raise TrendsError("Google Trends is rate-limiting requests right now. Wait a few minutes and try again.")
         retry_after = r.headers.get("Retry-After", "")
         await asyncio.sleep(min(float(retry_after), 60.0) if retry_after.isdigit() else delay)
+    if "zscaler" in r.text[:20000].lower():
+        raise TrendsBlocked("Google Trends is blocked by your company's network filter (Zscaler). "
+                            "Ask IT to allow trends.google.com, or add SERPAPI_API_KEY to .env.")
+    if r.status_code == 403:
+        raise TrendsBlocked("Google Trends refused the request (HTTP 403).")
     if r.status_code >= 400:
         raise TrendsError(f"Google Trends returned HTTP {r.status_code}.")
-    return _json(r.text)
+    try:
+        return _json(r.text)
+    except TrendsError as exc:
+        raise TrendsBlocked(str(exc)) from exc
 
 
 async def google_trends(keywords: list[str], state: str | None = None, timeframe: str = "year",
-                        transport: httpx.AsyncBaseTransport | None = None) -> dict[str, Any]:
+                        transport: httpx.AsyncBaseTransport | None = None,
+                        serpapi_key: str | None = None) -> dict[str, Any]:
     """Up to 5 keywords compared in one place (India or one state) over one period."""
     keywords = [k.strip() for k in keywords if k.strip()][:5]
     if not keywords:
         raise TrendsError("Give at least one keyword.")
     geo, time = geo_code(state), TIMEFRAMES.get(timeframe, TIMEFRAMES["year"])
-    cache = CACHE_DIR / (hashlib.sha256(json.dumps([keywords, geo, time]).encode()).hexdigest()[:20] + ".json")
-    if transport is None and cache.is_file() and clock.time() - cache.stat().st_mtime < CACHE_SECONDS:
+    cache_key = hashlib.sha256(json.dumps([keywords, geo, time]).encode()).hexdigest()[:20]
+    cache = CACHE_DIR / f"{cache_key}.json"
+    if transport is None and CACHE_TABLE is not None:
+        hit = CACHE_TABLE.get_fresh(f"trends:{cache_key}", CACHE_SECONDS)
+        if hit:
+            return {**hit, "cached": True}
+    elif transport is None and cache.is_file() and clock.time() - cache.stat().st_mtime < CACHE_SECONDS:
         return {**json.loads(cache.read_text(encoding="utf-8")), "cached": True}
+    try:
+        points, regions, related = await _direct(keywords, geo, time, transport)
+        source = "Google Trends"
+    except TrendsBlocked:
+        if not serpapi_key:
+            raise
+        points, regions, related = await _serpapi(keywords, geo, time, serpapi_key, transport)
+        source = "Google Trends via SerpApi"
+    result = {"keywords": keywords, "geo": geo, "state": state, "timeframe": timeframe, "points": points,
+              "summary": [_summary(k, [p["values"][i] for p in points if len(p["values"]) > i])
+                          for i, k in enumerate(keywords)],
+              "by_region": sorted(regions, key=lambda r: -max(r["values"]))[:25], "related": related,
+              "source": source,
+              "note": "Values are relative interest (100 = peak in this place and period), not search counts.",
+              "fetched_at": int(clock.time())}
+    if transport is None and points and CACHE_TABLE is not None:
+        CACHE_TABLE.put(f"trends:{cache_key}", result)
+    elif transport is None and points:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    return {**result, "cached": False}
+
+
+async def _direct(keywords: list[str], geo: str, time: str, transport) -> tuple[list, list, dict]:
+    """The endpoints the trends.google.com page itself calls."""
     common = {"hl": "en-US", "tz": "-330"}
     async with httpx.AsyncClient(headers=_HEADERS, timeout=20, follow_redirects=True, transport=transport) as client:
         try:
@@ -100,16 +151,60 @@ async def google_trends(keywords: list[str], state: str | None = None, timeframe
               for p in timeline]
     regions = [{"region": g.get("geoName"), "values": g.get("value", [])}
                for g in (by_region or {}).get("default", {}).get("geoMapData", []) if any(g.get("value", []))]
-    result = {"keywords": keywords, "geo": geo, "state": state, "timeframe": timeframe, "points": points,
-            "summary": [_summary(k, [p["values"][i] for p in points if len(p["values"]) > i])
-                        for i, k in enumerate(keywords)],
-            "by_region": sorted(regions, key=lambda r: -max(r["values"]))[:25], "related": related,
-            "note": "Values are relative interest (100 = peak in this place and period), not search counts.",
-            "fetched_at": int(clock.time())}
-    if transport is None and points:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-    return {**result, "cached": False}
+    return points, regions, related
+
+
+async def _serpapi(keywords: list[str], geo: str, time: str, key: str, transport) -> tuple[list, list, dict]:
+    """The same three views from SerpApi's official Google Trends engine (an API call, not page scraping)."""
+    from .http import API_USER_AGENT  # local import keeps trends.py importable on its own
+
+    base = {"engine": "google_trends", "geo": geo, "date": time, "tz": "-330", "hl": "en", "api_key": key}
+
+    async def call(client: httpx.AsyncClient, **params: str) -> dict[str, Any]:
+        try:
+            r = await client.get(SERPAPI_URL, params={**base, **params})
+        except httpx.HTTPError as exc:
+            raise TrendsError(f"Could not reach SerpApi for Google Trends ({exc.__class__.__name__}).") from exc
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        error = str(data.get("error", ""))
+        if "returned any results" in error:  # "Google Trends hasn't returned any results for this query."
+            return {}
+        if r.status_code >= 400 or error:
+            raise TrendsError(f"SerpApi Google Trends: {error or f'HTTP {r.status_code}'}")
+        return data
+
+    def pick(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        return [{"query": x.get("query"), "value": x.get("value")} for x in rows or []][:20]
+
+    async with httpx.AsyncClient(headers={"User-Agent": API_USER_AGENT}, timeout=40, transport=transport) as client:
+        q = ",".join(keywords)
+        series = await call(client, q=q, data_type="TIMESERIES")
+        regions = []
+        if len(keywords) == 1:
+            geo_data = await call(client, q=q, data_type="GEO_MAP_0")
+            regions = [{"region": g.get("location"), "values": [g.get("extracted_value", 0)]}
+                       for g in geo_data.get("interest_by_region", []) if g.get("extracted_value")]
+        else:
+            geo_data = await call(client, q=q, data_type="GEO_MAP")
+            for g in geo_data.get("compared_breakdown_by_region", []):
+                by_query = {v.get("query"): v.get("extracted_value", 0) for v in g.get("values", [])}
+                values = [by_query.get(k, 0) for k in keywords]
+                if any(values):
+                    regions.append({"region": g.get("location"), "values": values})
+        related = {}
+        for kw in keywords[:SERPAPI_RELATED_MAX]:
+            rq = (await call(client, q=kw, data_type="RELATED_QUERIES")).get("related_queries", {})
+            if rq.get("top") or rq.get("rising"):
+                related[kw] = {"top": pick(rq.get("top")), "rising": pick(rq.get("rising"))}
+
+    points = []
+    for row in series.get("interest_over_time", {}).get("timeline_data", []):
+        by_query = {v.get("query"): v.get("extracted_value", 0) for v in row.get("values", [])}
+        points.append({"time": row.get("date"), "values": [by_query.get(k, 0) for k in keywords]})
+    return points, regions, related
 
 
 async def _widget(client, widgets, wid, path, common):

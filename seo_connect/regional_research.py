@@ -24,6 +24,7 @@ from .scriptgen import FALLBACK_BETA, ScriptGenError
 log = logging.getLogger(__name__)
 CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "regional"
 CACHE_SECONDS = 14 * 24 * 3600
+CACHE_TABLE = None  # seo_connect.db.Table("cache"), set by the server when PostgreSQL is configured
 
 _S = {"type": "string"}
 _STRS = {"type": "array", "items": _S}
@@ -69,8 +70,8 @@ SUBMIT_TOOL = {
     "input_schema": BRIEF_SCHEMA,
 }
 
-SYSTEM = """You are a regional market researcher for the marketing team of an IVF / fertility institution in
-India. You research a territory for one month so the team can plan regionally relevant, NMC-compliant
+SYSTEM = """You are a regional market researcher for the marketing team of an Indian medical institution whose
+field is: <<SPECIALTY>>. You research a territory for one month so the team can plan regionally relevant, NMC-compliant
 communication (NMC advertising guidelines, Public Notice R-13014/01/2024-Ethics, 06-10-2026).
 
 Research with web search, then call submit_regional_brief once. Rules:
@@ -84,7 +85,7 @@ Research with web search, then call submit_regional_brief once. Rules:
   health awareness. Never success rates, superlatives, offers, testimonials or fear-based messaging.
 - Languages: the main language and dialects people actually use online in this territory, the script,
   and tone notes (formal / colloquial, code-mixing such as Hinglish).
-- Health context: only sourced, general facts relevant to fertility and reproductive health in the
+- Health context: only sourced, general facts relevant to <<SPECIALTY>> in the
   region (awareness levels, myths, access, family decision-making). No invented statistics: if no
   reliable figure exists, say so qualitatively.
 - Channel notes: how people in this territory use the requested channel(s) (formats, timing, language).
@@ -93,8 +94,11 @@ Research with web search, then call submit_regional_brief once. Rules:
 Keep each list item to one or two sentences."""
 
 
-def _cache_path(territory: Territory, month: str, channels: tuple[str, ...]) -> Path:
-    key = json.dumps([territory.to_dict()["label"], territory.zone, month, sorted(channels)], sort_keys=True)
+def _cache_path(territory: Territory, month: str, channels: tuple[str, ...], topic: str = "") -> Path:
+    parts = [territory.to_dict()["label"], territory.zone, month, sorted(channels)]
+    if topic and topic != "IVF and fertility care":  # each field gets its own research (older cache keys stay valid)
+        parts.append(topic.lower())
+    key = json.dumps(parts, sort_keys=True)
     return CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()[:20]}.json"
 
 
@@ -108,10 +112,16 @@ def _user_location(t: Territory) -> dict[str, Any]:
 
 
 async def regional_brief(settings: Settings, territory: Territory, month: str, channels: tuple[str, ...],
-                         topic: str = "IVF and fertility care", *, refresh: bool = False,
+                         topic: str | None = None, *, refresh: bool = False,
                          client: anthropic.AsyncAnthropic | None = None) -> dict[str, Any]:
-    path = _cache_path(territory, month, channels)
-    if not refresh and path.is_file() and time.time() - path.stat().st_mtime < CACHE_SECONDS:
+    topic = topic or getattr(settings, "specialty", None) or "healthcare"
+    path = _cache_path(territory, month, channels, topic)
+    use_db = CACHE_TABLE is not None and client is None
+    if not refresh and use_db:
+        cached = CACHE_TABLE.get_fresh(f"regional:{path.stem}", CACHE_SECONDS)
+        if cached:
+            return {**cached, "cached": True}
+    elif not refresh and path.is_file() and time.time() - path.stat().st_mtime < CACHE_SECONDS:
         cached = json.loads(path.read_text(encoding="utf-8"))
         return {**cached, "cached": True}
 
@@ -141,7 +151,7 @@ async def regional_brief(settings: Settings, territory: Territory, month: str, c
         try:
             response = await client.beta.messages.create(
                 model=settings.content_model, max_tokens=16000, betas=[FALLBACK_BETA], fallbacks="default",
-                system=SYSTEM, tools=tools, tool_choice={"type": "auto"},
+                system=SYSTEM.replace("<<SPECIALTY>>", topic), tools=tools, tool_choice={"type": "auto"},
                 output_config={"effort": settings.content_effort}, messages=messages)
         except anthropic.AuthenticationError as exc:
             raise ScriptGenError("ANTHROPIC_API_KEY was rejected. Check the key in .env.") from exc
@@ -170,8 +180,11 @@ async def regional_brief(settings: Settings, territory: Territory, month: str, c
             result = {"territory": territory.to_dict(), "month": month, "channels": list(channels),
                       "brief": brief, "sources": [{"url": u, "title": t} for u, t in list(sources.items())[:40]],
                       "model": response.model, "usage": usage, "generated_at": int(time.time())}
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            if use_db:
+                CACHE_TABLE.put(f"regional:{path.stem}", result)
+            else:
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
             return {**result, "cached": False}
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason != "pause_turn":  # finished talking without submitting: ask once more

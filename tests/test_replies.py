@@ -7,8 +7,8 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from market_scraper import Settings
-from market_scraper.publishers import target_for
+from seo_connect import Settings
+from seo_connect.publishers import target_for
 
 BRAND = "Indira IVF"
 REDDIT = "https://www.reddit.com/r/IVF/comments/abc12/is_ivf_painful/"
@@ -47,7 +47,7 @@ def make_client():
                     {"data": {"permalink": "/r/IVF/comments/abc12/x/new1/"}}]}}})
             return httpx.Response(404)
 
-        app = create_app(settings, transport=httpx.MockTransport(handler or default), allowed_hosts=["testserver"])
+        app = create_app(settings, require_login=False, transport=httpx.MockTransport(handler or default), allowed_hosts=["testserver"])
         return TestClient(app), posted
     return build
 
@@ -152,7 +152,7 @@ def test_behind_nginx_the_public_site_can_write_but_other_sites_cannot():
     from fastapi.testclient import TestClient
     from server import create_app
 
-    client = TestClient(create_app(POSTABLE, allowed_hosts=["127.0.0.1", "localhost", "seo.example.com"]),
+    client = TestClient(create_app(POSTABLE, require_login=False, allowed_hosts=["127.0.0.1", "localhost", "seo.example.com"]),
                         base_url="https://seo.example.com")
     rid = add(client)["id"]
     ok = client.put(f"/api/replies/{rid}", json={"reply": GOOD}, headers={"Origin": "https://seo.example.com"})
@@ -160,7 +160,7 @@ def test_behind_nginx_the_public_site_can_write_but_other_sites_cannot():
     evil = client.put(f"/api/replies/{rid}", json={"reply": "x"}, headers={"Origin": "https://evil.example.com"})
     assert evil.status_code == 403
 
-    open_server = TestClient(create_app(POSTABLE, allowed_hosts=["*"]), base_url="http://10.0.0.5:8000")
+    open_server = TestClient(create_app(POSTABLE, require_login=False, allowed_hosts=["*"]), base_url="http://10.0.0.5:8000")
     rid = add(open_server)["id"]
     assert open_server.put(f"/api/replies/{rid}", json={"reply": GOOD},
                            headers={"Origin": "http://10.0.0.5:8000"}).status_code == 200

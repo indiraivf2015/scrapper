@@ -16,8 +16,8 @@ import logging
 import sys
 from pathlib import Path
 
-from market_scraper import Settings
-from market_scraper.keywords import KeywordEngine, KeywordRequest
+from seo_connect import Settings
+from seo_connect.keywords import KeywordEngine, KeywordRequest
 
 
 def main(argv: list[str] | None = None) -> int:

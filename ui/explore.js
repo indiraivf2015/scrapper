@@ -5,7 +5,9 @@
 // Keyword text is external (Google autocomplete): it is only ever inserted as text.
 
 import { $, describeError, download, el, safeUrl, slug, toCsv } from "./common.js";
+import { confirmDialog } from "./dialog.js";
 import { intentBar } from "./keywords.js";
+import { can } from "./auth.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const GROUPS = [
@@ -128,10 +130,10 @@ function renderHistory() {
     el("td", { class: "muted", title: new Date(h.created_at).toLocaleString() }, ago(h.created_at)),
     el("td", {}, el("div", { class: "row-actions" },
       el("a", { class: "btn btn-ghost btn-sm", href: `#search/${h.id}` }, "Open"),
-      el("button", { type: "button", class: "btn btn-ghost btn-sm", title: "Run this search again for fresh results",
-        onclick: () => rerun(h) }, "Re-run"),
-      el("button", { type: "button", class: "btn btn-ghost btn-sm danger", "aria-label": `Delete search ${h.keyword}`,
-        onclick: () => removeSearch(h) }, "Delete"))))));
+      can("RESEARCH_KEYWORDS_RUN") ? el("button", { type: "button", class: "btn btn-ghost btn-sm", title: "Run this search again for fresh results",
+        onclick: () => rerun(h) }, "Re-run") : null,
+      can("RESEARCH_KEYWORDS_DELETE") ? el("button", { type: "button", class: "btn btn-ghost btn-sm danger", "aria-label": `Delete search ${h.keyword}`,
+        onclick: () => removeSearch(h) }, "Delete") : null)))));
 }
 
 function rerun(h) {
@@ -145,7 +147,8 @@ function rerun(h) {
 }
 
 async function removeSearch(h) {
-  if (!window.confirm(`Delete the search “${h.keyword}”?`)) return;
+  if (!await confirmDialog({ title: "Delete this search?", message: `\u201c${h.keyword}\u201d and its keyword ideas will be removed for everyone in this project.`,
+    confirmText: "Delete search", danger: true })) return;
   try {
     await api(`/api/searches/${h.id}`, { method: "DELETE" });
   } catch (err) {

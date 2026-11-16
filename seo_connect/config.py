@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -57,7 +57,7 @@ class Settings:
     # --- Reddit (official OAuth API) ---
     reddit_client_id: str | None = None
     reddit_client_secret: str | None = None
-    reddit_user_agent: str = "python:market-scraper:1.0 (by /u/your_reddit_username)"
+    reddit_user_agent: str = "python:seo-connect:1.0 (by /u/your_reddit_username)"
     reddit_sort: str = "relevance"
     reddit_time_filter: str = "month"
     reddit_comment_posts: int = 5
@@ -83,9 +83,34 @@ class Settings:
 
     # --- Content writer (Claude API) ---
     anthropic_api_key: str | None = None
+    pagespeed_api_key: str | None = None  # optional: Core Web Vitals in the site audit (free key)
+    # --- PostgreSQL (optional; without DB_HOST everything is stored as JSON files under data/) ---
+    db_host: str | None = None
+    db_port: int = 5432
+    db_user: str | None = None
+    db_password: str | None = field(default=None, repr=False)  # never in logs or tracebacks
+    db_name: str = "seo_connect_db"
+    db_ssl: bool = True
+    # --- SEO data + AI providers (optional) ---
+    semrush_api_key: str | None = field(default=None, repr=False)
+    semrush_database: str = "in"
+    dataforseo_login: str | None = None
+    dataforseo_password: str | None = field(default=None, repr=False)
+    dataforseo_location_code: int = 2356  # India
+    dataforseo_language_code: str = "en"
+    openai_api_key: str | None = field(default=None, repr=False)
+    # --- AWS S3 for profile photos and project images (optional) ---
+    aws_access_key_id: str | None = None
+    aws_secret_access_key: str | None = field(default=None, repr=False)
+    aws_region: str | None = None
+    aws_bucket_name: str | None = None
+    s3_key_prefix: str = "seo-connect"
+    s3_public_base_url: str | None = None
     content_model: str = "claude-opus-5-5"
     content_effort: str = "medium"
     brand_name: str | None = "Indira IVF"  # institution's legal/brand name, shown on every generated piece (NMC 8.3 i)
+    specialty: str = "IVF and fertility care"  # what the institution does: AI prompts, planner topic, examples
+    specialist: str = "fertility specialist"  # who people are told to consult for personal advice
 
     # --- Reply queue: posting approved replies (each needs a human approval first) ---
     reddit_username: str | None = None  # brand account; script-app password grant (2FA must be off)
@@ -160,9 +185,31 @@ class Settings:
             quora_fetch_answers=_bool("QUORA_FETCH_ANSWERS", True),
             quora_max_pages=_int("QUORA_MAX_PAGES", 5),
             anthropic_api_key=_get("ANTHROPIC_API_KEY"),
+            pagespeed_api_key=_get("PAGESPEED_API_KEY"),
+            db_host=_get("DB_HOST"),
+            db_port=int(_get("DB_PORT") or 5432),
+            db_user=_get("DB_USERNAME"),
+            db_password=_get("DB_PASSWORD"),
+            db_name=_get("DB_DATABASE") or "seo_connect_db",
+            db_ssl=(_get("DB_SSL") or "true").lower() in ("1", "true", "yes", "require"),
+            semrush_api_key=_get("SEMRUSH_API_KEY"),
+            semrush_database=_get("SEMRUSH_DATABASE") or "in",
+            dataforseo_login=_get("DATAFORSEO_LOGIN"),
+            dataforseo_password=_get("DATAFORSEO_PASSWORD"),
+            dataforseo_location_code=int(_get("DATAFORSEO_LOCATION_CODE") or 2356),
+            dataforseo_language_code=_get("DATAFORSEO_LANGUAGE_CODE") or "en",
+            openai_api_key=_get("OPENAI_API_KEY"),
+            aws_access_key_id=_get("AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=_get("AWS_SECRET_ACCESS_KEY"),
+            aws_region=_get("AWS_REGION"),
+            aws_bucket_name=_get("AWS_BUCKET_NAME"),
+            s3_key_prefix=(_get("S3_KEY_PREFIX") or "seo-connect").strip("/"),
+            s3_public_base_url=(_get("S3_PUBLIC_BASE_URL") or "").rstrip("/") or None,
             content_model=_get("CONTENT_MODEL", "claude-opus-5-5"),
             content_effort=_get("CONTENT_EFFORT", "medium"),
             brand_name=_get("BRAND_NAME", "Indira IVF"),
+            specialty=_get("SPECIALTY", "IVF and fertility care"),
+            specialist=_get("SPECIALIST", "fertility specialist"),
             reddit_username=_get("REDDIT_USERNAME"),
             reddit_password=_get("REDDIT_PASSWORD"),
             youtube_oauth_client_id=_get("YOUTUBE_OAUTH_CLIENT_ID"),
