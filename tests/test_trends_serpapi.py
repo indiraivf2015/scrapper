@@ -86,3 +86,11 @@ def test_city_is_picked_out_of_its_state(monkeypatch):
     out = asyncio.run(trends.google_trends(["ivf"], "West Bengal", city="Kolkata"))
     assert out["city_rank"] == 2 and out["city_values"] == [87]
     assert trends._same_city("Bangalore", "Bengaluru") and not trends._same_city("Kolkata", "Howrah")
+
+
+def test_stock_market_searches_are_dropped_from_related():
+    from seo_connect.trends import _clean_related
+    out = _clean_related({"ivf": {"rising": [{"query": "gaudium ivf ipo gmp"}, {"query": "ivf cost in kolkata"},
+                                             {"query": "gaudium ivf share price"}], "top": [{"query": "ivf treatment"}]}})
+    assert [q["query"] for q in out["ivf"]["rising"]] == ["ivf cost in kolkata"]
+    assert out["ivf"]["top"] == [{"query": "ivf treatment"}]

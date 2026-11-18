@@ -44,7 +44,8 @@ Sound like a person, not a machine:
   to ask the doctor. Prefer one specific detail over three general ones.
 - Make it local where it fits naturally: the city or state, its season, festivals, language and how families
   there decide (from the regional hook). No stereotypes.
-- Indian English spelling (centre, colour, programme). Money only as [PLACEHOLDER]; never invent prices.
+- Indian English spelling (centre, colour, programme). Never state a price or invent one.
+- Reader-facing text never contains [PLACEHOLDER] or any square-bracket note. Use clinic_facts exactly for addresses, phone numbers, hours, services and doctors. If a detail is not in clinic_facts, write around it the way a person would ("ask the team which languages your counsellor speaks when you book", "your itemised estimate will list this"). Never state a price. The only brackets allowed: "Reg. No. [SMC/NMR NO.]" right after a named doctor, and the final review line.
 - Do NOT use these words or phrases anywhere: delve, dive in / deep dive, navigate (as in a journey), embark,
   journey (more than once), realm, tapestry, testament, landscape, crucial, pivotal, paramount, vital role,
   plays a key role, seamless, robust, holistic, comprehensive guide, unlock, empower, elevate, leverage, foster,
@@ -69,12 +70,12 @@ Structure (Markdown in body_markdown; the H1 goes in `h1`, not in the body):
 - A short, kind closing paragraph that ends with the allowed CTA only (no "in conclusion").
   If a funnel_stage is given, write for that reader: TOFU educates; MOFU helps them compare and decide with facts
   (no success rates, rankings, reviews or testimonials); BOFU makes the next step easy and may close with a factual
-  Class B booking line: "[INSTITUTION NAME], [PLACEHOLDER: centre address], [PLACEHOLDER: phone / booking link]".
+  Class B booking line with the real centre, phone number or booking page from clinic_facts (no placeholders).
 - Last line, on its own: "_AI-assisted content. Medically reviewed by Dr [NAME], [QUALIFICATIONS], Reg. No.
   [SMC/NMR NO.]._"
 Length: {length}. Write in the slot's language (native script for Indian languages; keep code-mixing as the
 slot describes). meta_title under 60 characters, meta_description under 155, slug lowercase-with-hyphens.
-List every [PLACEHOLDER] you used in `placeholders`. Compliance verdict AMBER whenever anything needs a human
+In `placeholders` list only the brackets you were allowed to keep (doctor registration numbers), else leave it empty. Compliance verdict AMBER whenever anything needs a human
 to fill in or verify, otherwise GREEN.
 """
 
@@ -123,9 +124,15 @@ _TELL_PATTERNS = [
 ]
 
 
+_ALLOWED_BRACKETS = re.compile(r"\[(SMC/NMR NO\.|NAME|QUALIFICATIONS)\]")
+
+
 def style_tells(text: str) -> list[str]:
-    """Machine-sounding phrases left in the copy (empty = reads as written by a person)."""
+    """Machine-sounding phrases and leftover placeholders in the copy (empty = reads as written by a person)."""
     found: list[str] = []
+    leftovers = [m.group(0) for m in re.finditer(r"\[[^\]\n]{2,80}\]", text) if not _ALLOWED_BRACKETS.fullmatch(m.group(0))]
+    if leftovers:
+        found.append(f"placeholder text left for the reader ({leftovers[0]}): use the clinic facts or write around it")
     lower = text.lower()
     for pattern in _TELL_WORDS:
         m = re.search(pattern, lower)
@@ -183,9 +190,9 @@ async def _call(client: anthropic.AsyncAnthropic, settings: Settings, system: st
 
 
 async def write_blog(settings: Settings, slot: dict[str, Any], context: dict[str, Any], *, refresh: bool = False,
-                     client: anthropic.AsyncAnthropic | None = None) -> dict[str, Any]:
+                     client: anthropic.AsyncAnthropic | None = None, clinic_facts: str = "") -> dict[str, Any]:
     """One full article for a blog slot. `context`: month, territory, tone, language plan from the plan."""
-    key = _cache_key(settings, slot, context)
+    key = _cache_key(settings, slot, {**context, "facts": clinic_facts})
     use_cache = CACHE_TABLE is not None and client is None
     if use_cache and not refresh:
         cached = CACHE_TABLE.get_fresh(key, CACHE_SECONDS)
@@ -199,7 +206,8 @@ async def write_blog(settings: Settings, slot: dict[str, Any], context: dict[str
     fmt = slot.get("format") or "Blog post"
     system = for_institution(SYSTEM_PROMPT + BLOG_TASK.replace("{length}", LENGTH.get(fmt, LENGTH["Blog post"])), settings)
     request = {"institution_name": settings.brand_name or "[INSTITUTION NAME]", "field": getattr(settings, "specialty", ""),
-               "plan_context": context, "slot": slot}
+               "plan_context": context, "slot": slot,
+               "clinic_facts": clinic_facts or "none on file: name the institution only, give no address, phone or doctor"}
     if slot.get("funnel") in FUNNEL_GUIDE:  # blog planner topics: write for the reader's stage in the funnel
         request["funnel_stage"] = f"{slot['funnel']}: {FUNNEL_GUIDE[slot['funnel']]}"
     article = await _call(client, settings, system,

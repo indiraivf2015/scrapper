@@ -137,12 +137,15 @@ def test_google_trends_parses_explore_widgets():
         if path.endswith("/relatedsearches"):
             return httpx.Response(200, text=")]}',\n" + json.dumps({"default": {"rankedList": [
                 {"rankedKeyword": [{"query": "ivf cost", "formattedValue": "100"}]},
-                {"rankedKeyword": [{"query": "ivf ipo", "formattedValue": "Breakout"}]}]}}))
+                {"rankedKeyword": [{"query": "ivf ipo gmp", "formattedValue": "Breakout"},
+                                      {"query": "ivf injections", "formattedValue": "Breakout"}]}]}}))
         return httpx.Response(200, text="<html></html>")
 
     out = asyncio.run(google_trends(["ivf"], "Delhi", "year", transport=httpx.MockTransport(handler)))
     assert out["geo"] == "IN-DL" and out["summary"][0]["direction"] == "rising"
-    assert out["related"]["ivf"]["rising"][0]["query"] == "ivf ipo" and out["by_region"][0]["region"] == "New Delhi"
+    # stock-market searches ("ivf ipo gmp") are dropped; patient searches stay
+    assert [q["query"] for q in out["related"]["ivf"]["rising"]] == ["ivf injections"]
+    assert out["by_region"][0]["region"] == "New Delhi"
 
 
 def test_open_queries_rank_interest_over_existing_answers():

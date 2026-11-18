@@ -262,6 +262,17 @@ class KeywordEngine:
             raise FetchError(f"All {stats.sent} autocomplete requests failed: {stats.errors[0] if stats.errors else ''}")
 
         ideas, groups_out = self._collect_ideas(seed, jobs, suggestions)
+        if request.country.lower() == "in":  # India target: "ivf cost uk", "ivf australia" are someone else's market
+            from .planner import is_foreign  # local import: planner depends on this module's neighbours
+            dropped = [i for i in ideas if is_foreign(i.keyword)]
+            if dropped:
+                gone = {i.keyword for i in dropped}
+                ideas = [i for i in ideas if i.keyword not in gone]
+                groups_out = {g: [m for m in ({**m, "keywords": [k for k in m["keywords"] if k not in gone]} for m in mods)
+                                  if m["keywords"]] for g, mods in groups_out.items()}
+                groups_out = {g: mods for g, mods in groups_out.items() if mods}
+                stats.errors.append(f"Left out {len(dropped)} searches about other countries (e.g. "
+                                    f"“{dropped[0].keyword}”) because the target is India.")
         own = frozenset(t.lower() for t in self.settings.own_brand_terms)
         rivals = (COMPETITOR_BRANDS | {t.lower() for t in self.settings.competitor_terms}) - own
         for idea in ideas:

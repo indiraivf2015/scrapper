@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time as clock
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,18 @@ CITY_ALIASES = {"kolkata": {"calcutta"}, "mumbai": {"bombay"}, "chennai": {"madr
                 "puducherry": {"pondicherry"}, "prayagraj": {"allahabad"}, "kochi": {"cochin"}, "mysuru": {"mysore"}}
 
 
+# "Gaudium IVF IPO GMP", "share price", "Shree Ram Twistex IPO": company and stock-market searches that ride on a word
+# in the keyword. They say nothing about what patients look for, so they never reach a plan or a brief.
+_MARKET_NOISE = re.compile(r"\b(ipo|gmp|shares?|stocks?|nse|bse|sensex|nifty|listing|allotment|subscription status|"
+                           r"price target|dividend|mutual funds?|demat|grey market|share price|market cap)\b", re.I)
+
+
+def _clean_related(related: dict[str, Any]) -> dict[str, Any]:
+    return {kw: {kind: [q for q in rows if not _MARKET_NOISE.search(str(q.get("query") or ""))]
+                 for kind, rows in (lists or {}).items()}
+            for kw, lists in (related or {}).items()}
+
+
 def _same_city(a: str, b: str) -> bool:
     a, b = a.strip().lower(), b.strip().lower()
     return a == b or b in CITY_ALIASES.get(a, set()) or a in CITY_ALIASES.get(b, set())
@@ -143,6 +156,7 @@ async def google_trends(keywords: list[str], state: str | None = None, timeframe
     """Up to 5 keywords in India, one state, or one city (Google Trends filters India by state at most, so a city
     is shown as its state broken down by city, with that city's own row picked out)."""
     result = await _trends(keywords, state, timeframe, transport, serpapi_key, city)
+    result = {**result, "related": _clean_related(result.get("related") or {})}
     if not city:
         return result
     rank = next((i for i, r in enumerate(result["by_region"]) if _same_city(city, r.get("region") or "")), None)

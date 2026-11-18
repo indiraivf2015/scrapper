@@ -12,8 +12,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/static/styles.css?v=40">
-  <script type="module" src="/static/app.js?v=40"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=46">
+  <script type="module" src="/static/app.js?v=46"></script>
 </head>
 <body data-auth="pending">
   <!-- Sign in (shown until /api/auth/me says who you are) -->
@@ -146,6 +146,9 @@
         <a href="#schema" data-perm="OPTIMIZATION_SCHEMA_VIEW">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg>
           <span>Schema &amp; llms.txt</span></a>
+        <a href="#analytics" data-perm="OPTIMIZATION_ANALYTICS_VIEW">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V14M9.5 20V9M15 20v-6M20.5 20V4"/></svg>
+          <span>Analytics</span></a>
         <span class="nav-group">Administration</span>
         <a href="#projects" data-perm="USERS_PROJECTS_VIEW">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>
@@ -260,6 +263,26 @@
       </div>
       <p id="audit-history-empty" class="none ex-history-empty" hidden>No audits yet. Enter a website above.</p>
     </section>
+  </main>
+
+  <main class="wrap" id="analytics-view" hidden>
+    <div class="page-head page-head-row">
+      <div>
+        <h1>Analytics</h1>
+        <p class="muted">Visitors, pages, blogs, traffic sources and AI assistants sending people to the site, from Google Analytics 4.</p>
+      </div>
+      <div class="rq-tools">
+        <div id="ga-periods" class="tabs" role="tablist" aria-label="Period">
+          <button type="button" class="tab" role="tab" data-days="7">7 days</button>
+          <button type="button" class="tab" role="tab" data-days="28">28 days</button>
+          <button type="button" class="tab" role="tab" data-days="90">90 days</button>
+        </div>
+        <button id="ga-refresh" type="button" class="btn btn-ghost btn-sm">Refresh</button>
+      </div>
+    </div>
+    <p id="ga-notice" class="notice" hidden></p>
+    <section id="ga-connection" class="card ga-connection"></section>
+    <div id="ga-report" class="ga-report" aria-live="polite"></div>
   </main>
 
   <main class="wrap" id="schema-view" hidden>
@@ -798,8 +821,12 @@
           <span class="muted small block">Autocomplete for the project's keywords, local to the place. Always on.</span></span></label>
         <label class="check" id="bp-src-kw-row"><input id="bp-src-kw" type="checkbox" checked><span><b>Keyword research</b>
           <span id="bp-src-kw-hint" class="muted small block"></span></span></label>
-        <label class="check" id="bp-src-social-row"><input id="bp-src-social" type="checkbox" checked><span><b>Your last Social listening run</b>
+        <label class="bp-src-pick-row"><span class="visually-hidden">Which Keyword research search</span>
+          <select id="bp-src-kw-pick" aria-label="Which Keyword research search"></select></label>
+        <label class="check" id="bp-src-social-row"><input id="bp-src-social" type="checkbox" checked><span><b>Your Social listening runs</b>
           <span id="bp-src-social-hint" class="muted small block"></span></span></label>
+        <label class="bp-src-pick-row"><span class="visually-hidden">Which Social listening run</span>
+          <select id="bp-src-social-pick" aria-label="Which Social listening run"></select></label>
         <label class="check"><input id="bp-src-trends" type="checkbox" checked><span><b>Google Trends</b>
           <span class="muted small block">What's rising or falling in the place, so timely topics come first.</span></span></label>
       </fieldset>
@@ -815,13 +842,16 @@
         <div><h2 id="bp-title"></h2><p id="bp-sub" class="muted small"></p></div>
         <div class="summary-actions">
           <button id="bp-skill" class="btn btn-primary" type="button">Download Claude skill (.md)</button>
+          <button id="bp-excel" class="btn btn-ghost" type="button">Excel template (.xlsx)</button>
           <button id="bp-skill-copy" class="btn btn-ghost" type="button">Copy skill</button>
         </div>
       </div>
       <div class="skill-howto">
-        <b>How to use the skill:</b> give the .md file to Claude (add it to a Claude Project, or install it as a skill in Claude Code)
-        and ask “Write day 1”, “Write the blog for 5 December” or “Write days 1 to 3”. Claude writes each blog in English and
-        the second language, in a human voice, within the NMC rules, from the research below.
+        <b>How to use it:</b> give Claude the skill (.md) and the Excel template (add both to a Claude Project, or install the
+        skill in Claude Code), then ask “Write days 1 to 5 and fill the Excel” or “Write all 30 days”. Claude writes each blog
+        in English and the second language, in a human voice, within the NMC rules, and returns the Excel with the portal's
+        exact columns: titles, slug, meta, keywords, table of contents, headings, HTML and Markdown content, FAQs, FAQ schema,
+        image prompt and alt text, category, tags, reviewer, word count, placeholders and NMC check.
       </div>
       <div id="bp-research" class="bp-research"></div>
       <div id="bp-funnels" class="bp-funnels"></div>

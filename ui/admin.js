@@ -366,6 +366,10 @@ function openProject(p = null, keepOpen = false) {
           "what the brand treats; AI writing and examples follow it")),
         field("Specialist to consult", input("specialist", { maxlength: "60", placeholder: "e.g. fertility specialist" }), "used in replies"),
         field("Example keywords", input("sample_keywords", { placeholder: "e.g. ivf, iui, pcos" }), "comma separated"),
+        el("div", { class: "wide" }, field("Clinic facts for content",
+          el("textarea", { name: "clinic_facts", rows: "10", maxlength: "6000", class: "facts-box",
+            placeholder: "Centres and addresses, phone numbers, email, hours, doctors (name, role, qualifications)…" }, v.clinic_facts || ""),
+          "blogs and the Claude skill use these instead of placeholders; keep them exactly right")),
         el("div", { class: "wide sf-field" }, el("span", { class: "sf-label" }, "Colour"), colors))),
     el("fieldset", { class: "sf-group" }, el("legend", {}, "Posting accounts"),
       el("p", { class: "muted small" }, "Replies from this project are posted only through these accounts, never another project's."),
@@ -383,7 +387,7 @@ async function saveProject(event, msg) {
   event.preventDefault();
   const form = new FormData(event.target);
   const body = {};
-  for (const key of ["name", "brand_name", "website", "own_brand_terms", "competitor_terms", "color", "specialty", "specialist", "sample_keywords"]) {
+  for (const key of ["name", "brand_name", "website", "own_brand_terms", "competitor_terms", "color", "specialty", "specialist", "sample_keywords", "clinic_facts"]) {
     body[key] = (form.get(key) || "").trim();
   }
   if (body.name.length < 2) { msg.hidden = false; msg.textContent = "Give the project a name."; return; }

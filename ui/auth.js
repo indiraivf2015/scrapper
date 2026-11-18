@@ -45,10 +45,11 @@ export const can = (tag) => document.body.dataset.auth === "open" || session.per
 export const VIEW_PERMISSION = {
   explore: "RESEARCH_KEYWORDS_VIEW", scan: "RESEARCH_SOCIAL_VIEW", trends: "RESEARCH_TRENDS_VIEW", campaign: "CAMPAIGNS_PLANNER_VIEW",
   keywords: "CAMPAIGNS_CALENDAR_VIEW", blogs: "CAMPAIGNS_BLOGS_VIEW", replies: "CAMPAIGNS_REPLIES_VIEW", audit: "OPTIMIZATION_AUDIT_VIEW", schema: "OPTIMIZATION_SCHEMA_VIEW",
+  analytics: "OPTIMIZATION_ANALYTICS_VIEW",
   projects: "USERS_PROJECTS_VIEW", users: "USERS_USERS_VIEW", roles: "USERS_ROLES_VIEW", account: null,
 };
 const VIEW_HASH = { explore: "#searches", scan: "#scan", trends: "#trends", campaign: "#campaign", keywords: "#keywords", blogs: "#blogs",
-  replies: "#replies", audit: "#audit", schema: "#schema", projects: "#projects", users: "#users", roles: "#roles", account: "#account" };
+  replies: "#replies", audit: "#audit", schema: "#schema", analytics: "#analytics", projects: "#projects", users: "#users", roles: "#roles", account: "#account" };
 export const canView = (view) => !VIEW_PERMISSION[view] || can(VIEW_PERMISSION[view]);
 export const firstAllowedHash = () => VIEW_HASH[Object.keys(VIEW_HASH).find(canView)] || "#account";
 

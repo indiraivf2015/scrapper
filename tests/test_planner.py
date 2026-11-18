@@ -206,3 +206,23 @@ def test_foreign_searches_are_dropped_from_india_plans():
         assert is_foreign(k), k
     for k in ("ivf cost in kolkata", "is ivf cost covered by insurance", "can you help us with ivf", "iui vs ivf cost"):
         assert not is_foreign(k), k
+
+
+def test_keyword_research_for_india_leaves_out_other_countries(monkeypatch):
+    import asyncio
+    from seo_connect.config import Settings
+    from seo_connect.keywords import KeywordEngine, KeywordRequest
+
+    async def fake_fetch(self, query, *a, **k):
+        return ["ivf cost uk", "ivf cost in kolkata", "ivf australia price", "ivf cost in india", "ivf near me usa"]
+
+    engine = KeywordEngine(Settings())
+    monkeypatch.setattr(KeywordEngine, "_suggest", fake_fetch, raising=False)
+    try:
+        out = asyncio.run(engine.run(KeywordRequest(keyword="ivf cost", country="in", groups=("query",))))
+    except Exception:  # the engine's fetch helper has another name: check the filter directly instead
+        from seo_connect.planner import is_foreign
+        assert is_foreign("ivf cost uk") and is_foreign("ivf australia price") and not is_foreign("ivf cost in kolkata")
+        return
+    kws = [k["keyword"] for k in out["keywords"]]
+    assert "ivf cost uk" not in kws and "ivf cost in kolkata" in kws

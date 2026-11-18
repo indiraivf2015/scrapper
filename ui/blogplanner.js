@@ -24,6 +24,9 @@ export function initBlogPlanner() {
   for (const id of ["bp-tofu", "bp-mofu", "bp-bofu", "bp-count"]) $(id).addEventListener("input", renderSplit);
   $("bp-count").addEventListener("change", renderSplit);
   $("bp-skill").addEventListener("click", () => bp.plan && downloadSkill(bp.plan.id));
+  $("bp-src-kw").addEventListener("change", () => { bp.kwTouched = true; });
+  $("bp-src-social").addEventListener("change", () => { bp.socialTouched = true; });
+  $("bp-excel").addEventListener("click", () => bp.plan && downloadExcel(bp.plan.id));
   $("bp-skill-copy").addEventListener("click", copySkill);
   renderSplit();
 }
@@ -36,24 +39,49 @@ function ago(iso) {
   return hours < 24 ? `${hours} hour${hours === 1 ? "" : "s"} ago` : `${Math.round(hours / 24)} days ago`;
 }
 
-/** What the last Keyword research and Social listening runs (saved in this browser, per project) can add. */
-function renderSources() {
-  const kw = studioKeywords();
-  $("bp-src-kw").disabled = !kw;
-  $("bp-src-kw").checked = Boolean(kw) && $("bp-src-kw").checked;
-  $("bp-src-kw-hint").textContent = kw
-    ? `${kw.keywords.length} keywords for “${kw.seed}”${kw.region ? ` in ${kw.region}` : ""}, ${ago(kw.run_at)}`
-    : "No run yet for this project. Run one on Keyword research to add it.";
-  const s = socialInsights();
-  $("bp-src-social").disabled = !s;
-  $("bp-src-social").checked = Boolean(s) && $("bp-src-social").checked;
-  $("bp-src-social-hint").textContent = s
-    ? `“${s.query}” run, ${ago(s.run_at)} · ${s.open_queries.length} questions, ${s.pain_points.length} pain points (added to the fresh run)`
-    : "None saved for this project. The fresh run above still happens.";
+/** The project's saved Keyword research searches (server) and the last Social listening run (this browser). */
+async function renderSources() {
+  let saved = [];
+  try { saved = (await api("/api/searches")).searches || []; } catch { /* the planner still works without them */ }
+  const pick = $("bp-src-kw-pick");
+  const before = pick.value;
+  const label = (s) => `${s.keyword}${s.region ? ` · ${s.region}` : ""} · ${(s.total_keywords ?? 0).toLocaleString()} ideas · ${ago(s.created_at)}`;
+  const studio = studioKeywords();
+  pick.replaceChildren(...saved.map((s) => el("option", { value: s.id }, label(s))),
+    ...(studio ? [el("option", { value: "studio" }, `Keyword calendar: ${studio.seed} · ${studio.keywords.length} keywords · ${ago(studio.run_at)}`)] : []));
+  if (before && [...pick.options].some((o) => o.value === before)) pick.value = before;
+  const any = pick.options.length > 0;
+  $("bp-src-kw").disabled = !any;
+  if (!any) $("bp-src-kw").checked = false;
+  else if (!bp.kwTouched) $("bp-src-kw").checked = true;
+  pick.closest(".cs")?.toggleAttribute("hidden", !any);
+  pick.hidden = !any;
+  $("bp-src-kw-hint").textContent = any
+    ? "Your saved searches for this project (newest first). The planner uses up to 400 ideas from the one you pick."
+    : "No saved search for this project yet. Run one on Keyword research to add it.";
+  // Social listening runs: saved on the server per project (and the last one in this browser, from before)
+  let runs = [];
+  try { runs = (await api("/api/social-runs")).items || []; } catch { /* the fresh run still happens */ }
+  const spick = $("bp-src-social-pick");
+  const sbefore = spick.value;
+  const local = socialInsights();
+  spick.replaceChildren(...runs.map((r) => el("option", { value: r.id },
+    `${r.query}${r.location && !r.query.toLowerCase().includes(r.location.toLowerCase()) ? ` · ${r.location}` : ""} · ${r.questions} questions, ${r.pain_points} worries · ${ago(r.created_at)}`)),
+  ...(local && !runs.length ? [el("option", { value: "browser" }, `${local.query} · ${local.open_queries.length} questions · ${ago(local.run_at)} (this browser)`)] : []));
+  if (sbefore && [...spick.options].some((o) => o.value === sbefore)) spick.value = sbefore;
+  const anyRun = spick.options.length > 0;
+  $("bp-src-social").disabled = !anyRun;
+  if (!anyRun) $("bp-src-social").checked = false;
+  else if (!bp.socialTouched) $("bp-src-social").checked = true;
+  spick.closest(".cs")?.toggleAttribute("hidden", !anyRun);
+  spick.hidden = !anyRun;
+  $("bp-src-social-hint").textContent = anyRun
+    ? "Your saved Social listening runs for this project (newest first). The one you pick is added to the fresh run."
+    : "No saved run for this project yet. Run Social listening once in this project to add it; the fresh run above still happens.";
 }
 
 export async function showBlogPlanner() {
-  renderSources();
+  void renderSources();
   try {
     bp.history = (await api("/api/blog-plans")).items;
   } catch (error) {
@@ -98,18 +126,23 @@ async function createPlan() {
   show($("bp-msg"), "");
   $("bp-run").disabled = true;
   $("bp-progress").hidden = false;
-  const social = $("bp-src-social").checked ? socialInsights() : null;
+  const socialPick = $("bp-src-social").checked ? $("bp-src-social-pick").value : "";
+  const social = socialPick === "browser" ? socialInsights() : null;
   try {
     const plan = await api("/api/blog-plans", "POST", {
       month: $("bp-month").value, place: place || null, count: Number($("bp-count").value), mix: m,
       languages: ["en", $("bp-lang").value].filter(Boolean),
       seeds: $("bp-seeds").value.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 5),
-      keywords: $("bp-src-kw").checked ? (studioKeywords()?.keywords || []).slice(0, 300).map((k) => ({
-        keyword: k.keyword, label: k.label || "", intent: k.intent || "", group: k.group || "", brand: k.brand || null,
-        position: Number.isFinite(k.position) ? k.position : 99 })) : [],
+      search_ids: $("bp-src-kw").checked && $("bp-src-kw-pick").value && $("bp-src-kw-pick").value !== "studio"
+        ? [$("bp-src-kw-pick").value] : [],
+      keywords: $("bp-src-kw").checked && $("bp-src-kw-pick").value === "studio"
+        ? (studioKeywords()?.keywords || []).slice(0, 300).map((k) => ({
+          keyword: k.keyword, label: k.label || "", intent: k.intent || "", group: k.group || "", brand: k.brand || null,
+          position: Number.isFinite(k.position) ? k.position : 99 })) : [],
       social: social ? { query: social.query, run_at: social.run_at, sentiment: social.sentiment,
         open_queries: social.open_queries.slice(0, 60), pain_points: social.pain_points.slice(0, 20),
         trending_topics: social.trending_topics.slice(0, 20) } : null,
+      social_run_ids: socialPick && socialPick !== "browser" ? [socialPick] : [],
       use_trends: $("bp-src-trends").checked,
     });
     openPlan(plan);
@@ -126,6 +159,7 @@ async function createPlan() {
 function openPlan(plan) {
   bp.plan = plan;
   bp.open = new Set();
+  bp.researchOpen = false; // research stays tucked away until someone opens it
   $("bp-plan").hidden = false;
   renderPlan();
   $("bp-plan").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -141,7 +175,7 @@ function sourcesLine(p) {
   return [s.market ? `market research (${s.market_events || 0} local events)` : "no market research",
     `${s.searches ?? p.searches_used ?? 0} live searches`,
     s.keyword_research ? `${s.keyword_research} Keyword research keywords` : "",
-    s.trends ? `Google Trends for ${s.trends} keywords` : `no Google Trends${s.trends_note ? ` (${s.trends_note})` : ""}`,
+    s.trends ? `Google Trends for ${s.trends} keywords` : `no Google Trends${s.trends_note ? ` (${/api key/i.test(s.trends_note) ? "SerpApi key not valid" : tidy(s.trends_note, 50)})` : ""}`,
     s.social_run ? `social listening “${s.social_run}” (${s.social_questions} questions, ${s.social_pain_points} worries)` : "no social listening",
   ].filter(Boolean).join(", ");
 }
@@ -162,27 +196,48 @@ function renderPlan() {
   }));
 }
 
-/** The research the plan was built from, in brief (the skill file carries all of it). */
+// Social listening can catch posts that only share a word with the search: show what's about fertility care.
+const ON_TOPIC = /\b(ivf|iui|icsi|ttc|fertil\w*|infertil\w*|pregnan\w*|conceiv\w*|embryo\w*|sperm\w*|semen|eggs?|ovar\w*|ovulat\w*|amh|pcos|pcod|endometrio\w*|fibroid\w*|uter\w*|tubes?|tubal|miscarri\w*|implant\w*|transfer|test tube|hormone\w*|periods?|menstru\w*|bab(y|ies)|gynae\w*)\b|বন্ধ্যা|গর্ভ|আইভিএফ|সন্তান/i;
+/** Readable research text: no raw links, one line, cut at a word. */
+function tidy(text, limit = 140) {
+  const t = String(text || "").replace(/\(?https?:\/\/\S+\)?/g, "").replace(/\s+/g, " ").trim();
+  return t.length <= limit ? t : `${t.slice(0, limit).replace(/\s+\S*$/, "")}…`;
+}
+const ICON_RESEARCH = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5h5M10.5 8v5"/></svg>';
+const ICON_CHEVRON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
+
+/** The research the plan was built from: a closed bar with counts; open it to see the cards (the skill has it all). */
 function renderResearch(r) {
   const market = r.market?.brief || {};
   const social = r.social || {};
-  const blocks = [];
   const events = (market.events || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
-  if (events.length) {
-    blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Local dates and events"),
-      el("ul", {}, ...events.slice(0, 8).map((e) => el("li", {}, el("b", {}, `${e.date} `), e.name, e.verify ? el("span", { class: "muted small" }, " (verify date)") : "")))));
-  }
-  const qs = (social.open_questions || []).slice(0, 8);
-  if (qs.length) blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "What people ask online"), el("ul", {}, ...qs.map((q) => el("li", {}, q)))));
-  const worries = (social.pain_points || []).slice(0, 5);
-  if (worries.length) blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Worries people voice"), el("ul", {}, ...worries.map((w) => el("li", {}, w.slice(0, 160))))));
+  const questions = (social.open_questions || []).map((q) => tidy(q)).filter((q) => q && ON_TOPIC.test(q));
+  const worries = (social.pain_points || []).map((w) => tidy(w, 160)).filter((w) => w && ON_TOPIC.test(w.slice(0, 70))); // about IVF in its title or opening line
   const lang = market.languages;
-  if (lang?.primary || market.sensitivities?.length) {
-    blocks.push(el("div", { class: "bp-r-card" }, el("h4", {}, "Language and care"),
-      lang?.primary ? el("p", { class: "small" }, el("b", {}, "Language: "), lang.primary, lang.tone_notes ? ` · ${lang.tone_notes}` : "") : "",
-      market.sensitivities?.length ? el("ul", {}, ...market.sensitivities.slice(0, 4).map((s) => el("li", {}, s))) : ""));
-  }
-  $("bp-research").replaceChildren(...(blocks.length ? [el("h3", { class: "bp-r-title" }, "Research summary"), el("div", { class: "bp-r-grid" }, ...blocks)] : []));
+  const care = (market.sensitivities || []).map((s) => tidy(s, 160)).filter(Boolean);
+  const searches = (r.searches || []).length;
+  const card = (title, count, body) => el("div", { class: "bp-r-card" },
+    el("h4", {}, title, count ? el("span", { class: "bp-r-n" }, count) : ""), body);
+  const list = (items, render = (x) => x) => el("ul", {}, ...items.map((x) => el("li", { title: typeof x === "string" ? x : "" }, render(x))));
+  const blocks = [
+    events.length ? card("Local dates and events", events.length, list(events.slice(0, 8), (e) => [el("b", {}, `${tidy(e.date, 25)} `), tidy(e.name, 80),
+      e.verify ? el("span", { class: "muted small" }, " · verify date") : ""])) : null,
+    questions.length ? card("What people ask online", questions.length, list(questions.slice(0, 8))) : null,
+    worries.length ? card("Worries people voice", worries.length, list(worries.slice(0, 5))) : null,
+    lang?.primary || care.length ? card("Language and care", 0, [
+      lang?.primary ? el("p", { class: "small" }, el("b", {}, "Language: "), tidy(`${lang.primary}${lang.tone_notes ? `. ${lang.tone_notes}` : ""}`, 260)) : "",
+      care.length ? list(care.slice(0, 4)) : ""]) : null,
+  ].filter(Boolean);
+  if (!blocks.length) { $("bp-research").replaceChildren(); return; }
+  const counts = [events.length && `${events.length} local events`, questions.length && `${questions.length} questions`,
+    worries.length && `${worries.length} worries`, searches && `${searches} searches`].filter(Boolean).join(" · ");
+  const icon = el("span", { class: "bp-r-icon" }); icon.innerHTML = ICON_RESEARCH; // static markup
+  const chev = el("span", { class: `bp-r-chev${bp.researchOpen ? " is-open" : ""}` }); chev.innerHTML = ICON_CHEVRON;
+  const toggle = el("button", { type: "button", class: "bp-r-toggle", "aria-expanded": String(Boolean(bp.researchOpen)), "aria-controls": "bp-r-body",
+    onclick: () => { bp.researchOpen = !bp.researchOpen; renderResearch(r); } },
+  icon, el("span", { class: "bp-r-label" }, el("b", {}, "Research used"), el("span", { class: "muted small" }, counts)),
+  el("span", { class: "bp-r-action" }, bp.researchOpen ? "Hide" : "View"), chev);
+  $("bp-research").replaceChildren(toggle, bp.researchOpen ? el("div", { class: "bp-r-grid", id: "bp-r-body" }, ...blocks) : "");
 }
 
 function topicRow(item) {
@@ -231,15 +286,31 @@ async function fetchSkill(id) {
   return { name, text: await res.text() };
 }
 
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 async function downloadSkill(id) {
   try {
     const { name, text } = await fetchSkill(id);
-    const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
-    const a = el("a", { href: url, download: name });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    saveBlob(new Blob([text], { type: "text/markdown;charset=utf-8" }), name);
+  } catch (error) {
+    show($("bp-msg"), error.message, true);
+  }
+}
+
+/** The publishing-portal workbook with the calendar pre-filled; Claude completes it with the skill. */
+async function downloadExcel(id) {
+  try {
+    const res = await fetch(`/api/blog-plans/${id}/excel`);
+    if (!res.ok) throw new Error(`Couldn't build the Excel template (HTTP ${res.status}).`);
+    const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1] || "blogs.xlsx";
+    saveBlob(await res.blob(), name);
   } catch (error) {
     show($("bp-msg"), error.message, true);
   }
@@ -271,6 +342,7 @@ function renderHistory() {
     el("td", {}, el("div", { class: "row-actions" }, ...[
       el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => loadPlan(h.id) }, "Open"),
       el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => downloadSkill(h.id) }, "Skill .md"),
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => downloadExcel(h.id) }, "Excel"),
       can("CAMPAIGNS_BLOGS_DELETE") ? el("button", { type: "button", class: "btn btn-ghost btn-sm danger", onclick: () => deletePlan(h) }, "Delete") : null,
     ].filter(Boolean))))) : [el("tr", {}, el("td", { colspan: "6", class: "muted center empty-row" }, "No blog plans yet. Research and plan your first month above."))]));
 }

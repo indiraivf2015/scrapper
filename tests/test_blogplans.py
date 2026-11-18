@@ -95,3 +95,78 @@ def test_skill_file_carries_research_calendar_languages_and_nmc_rules():
                  "Bengali (বাংলা)", "NMC rules", "Success rates", "Testimonials", "delve", "TOFU · Awareness",
                  "Convert: first consultation, documents, counselling, estimates, how to book.", "Day 1", "Day 2"):
         assert must in md, must
+
+
+
+def test_excel_template_matches_the_marketing_agent_import():
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from seo_connect.blogskill import EXCEL_COLUMN_NAMES, EXCEL_SHEET, GUIDE_SHEET, excel_template
+    topics = [dict(topic("BOFU", "First IVF consultation in Kolkata", "first ivf consultation"), local_title="প্রথম আইভিএফ পরামর্শ"),
+              topic("TOFU", "Early signs of PCOS", "pcos signs")]
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 50, "MOFU": 0, "BOFU": 50},
+                    topics=topics, by="x", searches_used=0, languages=["en", "bn"])
+    wb = load_workbook(BytesIO(excel_template(plan, {"brand_name": "Abha Surgy Centre"})))
+    assert wb.sheetnames == [EXCEL_SHEET, GUIDE_SHEET]
+    rows = list(wb[EXCEL_SHEET].iter_rows(values_only=True))
+    # the Marketing Agent's template columns, in its order (content-pack/blog-excel.parser.ts)
+    assert list(rows[0]) == ["title", "slug", "query", "location", "meta_title", "meta_description", "h1", "hero_headline",
+                             "hero_image_objects", "hero_image_prompt", "intro", "direct_answer", "key_facts",
+                             "body_markdown", "faq", "tags", "target_keywords", "references", "agent_purpose",
+                             "agent_audience", "agent_next_step", "bengali_summary",
+                             "bn_title", "bn_meta_title", "bn_meta_description", "bn_h1", "bn_intro", "bn_direct_answer",
+                             "bn_key_facts", "bn_body_markdown", "bn_faq", "bn_tags", "bn_target_keywords"] == EXCEL_COLUMN_NAMES
+    assert len(rows) == 3  # one row per blog
+    first = next(r for r in rows[1:] if r[0] == "First IVF consultation in Kolkata")
+    assert first[3] == "Kolkata" and first[2] == "first ivf consultation"
+    # the calendar's Bengali title seeds the Bengali version
+    assert first[EXCEL_COLUMN_NAMES.index("bn_title")] == "প্রথম আইভিএফ পরামর্শ"
+
+
+def test_skill_tells_claude_the_import_format_and_house_rules():
+    from seo_connect.blogskill import build_skill
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 100, "MOFU": 0, "BOFU": 0},
+                    topics=[topic("TOFU", "Early signs of PCOS", "pcos signs")], by="x", searches_used=0, languages=["en", "bn"])
+    md = build_skill(plan, {"name": "Abha Surgy", "brand_name": "Abha Surgy Centre", "specialist": "fertility doctor"})
+    for must in ("Content pack", "`bengali_summary`", "`body_markdown`", "## Quick answer", "## Key facts",
+                 "**Medical disclaimer:**", "No em dashes or en dashes", "3 to 5 words", "Q: ...", "200 rows",
+                 "Naming any hospital or clinic other than Abha Surgy Centre",
+                 # the full Bengali version, not a summary, and the FAQ shown only once
+                 "`bn_title`", "`bn_body_markdown`", "`bn_faq`", "The Bengali version", "whole article",
+                 "No FAQ section"):
+        assert must in md, must
+    assert "Content (HTML)" not in md and "—" not in md.split("## Output format")[1]
+    # the body is no longer told to carry its own FAQ section
+    assert "`## Frequently asked questions`: the same Q and As" not in md
+
+
+def test_skill_carries_the_marketing_agent_house_rules_and_rotates_angles():
+    from seo_connect.blogskill import build_skill
+    topics = [topic("MOFU", f"Comparing option {i}", f"option {i}") for i in range(4)]
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 0, "MOFU": 100, "BOFU": 0},
+                    topics=topics, by="x", searches_used=0, languages=["en", "bn"])
+    md = build_skill(plan, {"name": "Abha Surgy", "brand_name": "Abha Surgy Centre", "specialty": "IVF and fertility care",
+                            "specialist": "fertility specialist"})
+    for must in ("House rules", "senior content lead", "One post answers one search", "within the first 80 words",
+                 "never H4", "current year is 2026", "Western digits", "IVF, IUI, ICSI, AMH", "50 to 70 characters",
+                 "at most 34 characters", "Thin-for-agents check"):
+        assert must in md, must
+    angles = [line for line in md.splitlines() if line.startswith("- **Writing angle:")]
+    assert len(angles) == 4 and len(set(angles)) == 4  # neighbouring MOFU posts get different angles
+    assert "Patient experience" not in md and "success rates, what factors move them" not in md  # NMC-unsafe angles left out
+
+
+def test_skill_uses_the_clinic_facts_and_shows_the_human_voice_examples():
+    from seo_connect.blogskill import build_skill
+    from seo_connect.projects import CLINIC_FACTS
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 0, "MOFU": 0, "BOFU": 100},
+                    topics=[topic("BOFU", "Your first consultation at Abha Surgy", "first ivf consultation")], by="x",
+                    searches_used=0, languages=["en", "bn"])
+    project = {"name": "Abha Surgy", "brand_name": "Abha Surgy Centre", "clinic_facts": CLINIC_FACTS["abha-surgy"]}
+    md = build_skill(plan, project)
+    for must in ("## Clinic facts", "149/4, Biren Roy Road West, Sarsuna", "+91 98310 95626", "Monday to Saturday, 9 AM to 7 PM",
+                 "Dr. Konkon Das Mitra", "ডা. রেখা মাইতি", "Reg. No. [SMC/NMR NO.]", "Never praise, rank or promote",
+                 "In today's fast-paced world", "Read every paragraph aloud"):
+        assert must in md, must
+    assert "Dhruv" not in CLINIC_FACTS["abha-surgy"]  # the test doctor record is not a real doctor
+    assert "## Clinic facts" not in build_skill(plan, {"name": "X"})  # no facts, no section

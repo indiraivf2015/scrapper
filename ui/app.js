@@ -10,6 +10,7 @@ import { addToReplyQueue, initReplies, showReplies } from "./replies.js";
 import { bootAuth, canView, firstAllowedHash, showAccount, showUsers } from "./auth.js";
 import { initAdmin, showProjects, showRoles } from "./admin.js";
 import { initBlogPlanner, showBlogPlanner } from "./blogplanner.js";
+import { initAnalytics, showAnalytics } from "./analytics.js";
 import { initSelects } from "./select.js";
 import { initPlaceCombos } from "./combo.js";
 import { enhanceDialogs } from "./dialog.js";
@@ -656,9 +657,9 @@ const RESULT_COLUMNS = ["timestamp", "platform", "record_type", "title", "conten
 // ---------------------------------------------------------------- tabs
 
 function showView() {
-  const views = ["explore", "keywords", "blogs", "scan", "trends", "campaign", "replies", "account", "users", "audit", "schema", "roles", "projects"];
+  const views = ["explore", "keywords", "blogs", "scan", "trends", "campaign", "replies", "account", "users", "audit", "schema", "analytics", "roles", "projects"];
   const view = { "#keywords": "keywords", "#blogs": "blogs", "#scan": "scan", "#trends": "trends", "#campaign": "campaign",
-    "#replies": "replies", "#account": "account", "#users": "users", "#audit": "audit", "#schema": "schema",
+    "#replies": "replies", "#account": "account", "#users": "users", "#audit": "audit", "#schema": "schema", "#analytics": "analytics",
     "#roles": "roles", "#projects": "projects" }[location.hash.split("?")[0]] || "explore";
   if (!canView(view)) { // a page this role can't open (old bookmark, link from someone else): go to one it can
     location.replace(firstAllowedHash());
@@ -673,6 +674,7 @@ function showView() {
   if (view === "roles") showRoles();
   if (view === "projects") showProjects();
   if (view === "blogs") showBlogPlanner();
+  if (view === "analytics") showAnalytics();
   for (const v of views) $(`${v}-view`).hidden = v !== view;
   if (view === "explore" && !routeExplore(location.hash)) {
     history.replaceState(null, "", "#searches");
@@ -704,6 +706,7 @@ function init() {
   initAudit();
   initAdmin();
   initBlogPlanner();
+  initAnalytics();
   $("oq-csv").addEventListener("click", exportOpenQueries);
   window.addEventListener("hashchange", showView);
   showView();

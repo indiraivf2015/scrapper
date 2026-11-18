@@ -88,6 +88,34 @@ TOPICS_SCHEMA: dict[str, Any] = {
         }}}},
 }
 
+# Social listening for "ivf kolkata" also catches posts that merely mention a word (wedding drama, driving tests):
+# research only keeps what is about the project's field.
+_FERTILITY = re.compile(
+    r"\b(ivf|iui|icsi|ttc|fertil\w*|infertil\w*|pregnan\w*|conceiv\w*|concept\w*|embryo\w*|sperm\w*|semen|egg|eggs|ovar\w*|"
+    r"ovulat\w*|amh|pcos|pcod|endometrio\w*|fibroid\w*|uter\w*|tube|tubes|tubal|miscarri\w*|implant\w*|transfer|"
+    r"test tube|surrogac\w*|hormone\w*|period|periods|menstru\w*|baby|babies|parenthood|motherhood|gynae\w*|obgyn|"
+    r"বন্ধ্যা\w*|গর্ভ\w*|আইভিএফ|সন্তান\w*)", re.I)
+_URL = re.compile(r"\(?https?://\S+\)?")
+
+
+def on_topic(text: str, project: dict[str, Any] | None = None) -> bool:
+    """True when the text is about the project's field (its keywords, specialty words or fertility care)."""
+    text = text or ""
+    if _FERTILITY.search(text):
+        return True
+    project = project or {}
+    words = {w.lower() for w in project.get("sample_keywords") or [] if len(w) > 2}
+    words |= {w.lower() for w in re.findall(r"[A-Za-z]{5,}", project.get("specialty") or "")}
+    low = text.lower()
+    return any(re.search(rf"\b{re.escape(w)}", low) for w in words)
+
+
+def tidy(text: str, limit: int = 220) -> str:
+    """Research text for people to read: no raw links, one line, cut at a word."""
+    text = " ".join(_URL.sub("", text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+
+
 _STOP = frozenset("a an the of in on for to and or is are what how why when which who does do can should with at by "
                   "your you my me i it its be this that from vs versus near".split())
 _WORD = re.compile(r"[a-z0-9]+")

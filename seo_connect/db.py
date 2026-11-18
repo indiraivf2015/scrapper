@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 # roles live in the relational RBAC tables (seo_connect/rbac.py), not here
 TABLES = ("users", "projects", "searches", "replies", "manual_answers", "ai_answers", "audits",
-          "settings", "cache", "blog_plans")
+          "settings", "cache", "blog_plans", "social_runs")
 
 
 def _dump(data: Any) -> str:

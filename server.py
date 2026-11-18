@@ -48,13 +48,16 @@ from seo_connect.siteaudit import AuditError, audit_site
 from seo_connect import db as database, regional_research, trends as trends_module
 from seo_connect.scriptgen import ScriptGenError, generate_content
 from seo_connect import blogwriter
-from seo_connect.blogplans import DEFAULT_MIX, FUNNELS, BlogPlanStore, new_plan, pick_topics, plan_topics
-from seo_connect.blogskill import LANG_NAMES, build_skill, skill_name
+from seo_connect.blogplans import DEFAULT_MIX, FUNNELS, BlogPlanStore, new_plan, on_topic, pick_topics, plan_topics
+from seo_connect.blogskill import LANG_NAMES, build_skill, excel_template, skill_name
+from seo_connect.socialruns import SocialRunStore, compact as compact_run
 from seo_connect.planner import clean_keyword, is_foreign
 from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
 from seo_connect.answer_writer import AiAnswers, answers_for
 from seo_connect.youtube_account import (PendingSignIns, YouTubeAccount, YouTubeAuthError, auth_url,
                                             client_configured, exchange, start_loopback)
+from seo_connect import analytics as ga
+from seo_connect.utils import utc_now_iso
 from seo_connect.publishers import capabilities
 from seo_connect.replies import ReplyError, ReplyQueue, draft_reply
 from seo_connect.store import SearchStore
@@ -265,7 +268,9 @@ class BlogPlanBody(BaseModel):
     languages: list[str] = Field(default_factory=lambda: ["en", "bn"], max_length=3)
     mix: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_MIX))
     seeds: list[str] = Field(default_factory=list, max_length=5)  # default: the project's example keywords
-    keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword research results
+    keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword calendar run (browser)
+    search_ids: list[str] = Field(default_factory=list, max_length=3)  # saved Keyword research searches (server)
+    social_run_ids: list[str] = Field(default_factory=list, max_length=3)  # saved Social listening runs (server)
     social: SocialInsights | None = None  # the latest Social listening run
     use_trends: bool = True  # Google Trends for the head keywords
 
@@ -449,6 +454,7 @@ class ProjectBody(BaseModel):
     specialty: str | None = Field(None, max_length=80)
     specialist: str | None = Field(None, max_length=60)
     sample_keywords: list[str] | str | None = None
+    clinic_facts: str | None = Field(None, max_length=6000)  # address, phones, hours, doctors for content
     meta_page_access_token: str | None = Field(None, max_length=600)
 
 
@@ -505,6 +511,16 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             youtube_accounts[project_id] = YouTubeAccount(path, table=table("settings"),
                                                           key="youtube_account" if is_default else f"youtube_account:{project_id}")
         return youtube_accounts[project_id]
+
+    ga_accounts: dict[str, ga.AnalyticsAccount] = {}
+    ga_reports = ga.ReportCache()
+
+    def analytics_for(project_id: str) -> ga.AnalyticsAccount:
+        """Each project connects its own Google Analytics sign-in and property."""
+        if project_id not in ga_accounts:
+            path = youtube_account_file.with_name(f"ga_account.{project_id}.json") if youtube_account_file else None
+            ga_accounts[project_id] = ga.AnalyticsAccount(path, table=table("settings"), key=f"ga_account:{project_id}")
+        return ga_accounts[project_id]
 
     def settings_for(project_id: str | None) -> Settings:
         project = projects.find(project_id) or projects.find(projects.default_id)
@@ -923,13 +939,18 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                     seen.add(kw)
                     demand.append({"search": kw, "intent": k.get("intent"), "funnel": k.get("funnel")})
             studio = 0
-            for k in body.keywords:  # the team's own Keyword research run
-                kw = clean_keyword(k.keyword)
-                if kw in seen or is_foreign(kw) or k.brand == "competitor":
+            team_rows: list[dict] = [k.model_dump() for k in body.keywords]  # the team's own keyword runs
+            for sid in body.search_ids:  # saved Keyword research searches of this project, read here (1,000+ ideas)
+                saved = await asyncio.to_thread(store.get, sid)
+                if saved and in_project(saved):
+                    team_rows += sorted(saved.get("keywords") or [], key=lambda k: k.get("position", 99))[:400]
+            for k in team_rows:
+                kw = clean_keyword(k.get("keyword") or "")
+                if not kw or kw in seen or is_foreign(kw) or k.get("brand") == "competitor":
                     continue
                 seen.add(kw)
                 studio += 1
-                demand.append({"search": kw, "intent": k.intent, "group": k.group, "from": "keyword research"})
+                demand.append({"search": kw, "intent": k.get("intent"), "group": k.get("group"), "from": "keyword research"})
             where = resolve_place(body.place) if body.place else {"city": None, "state": None}
 
             async def trends_step():
@@ -953,9 +974,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                     return {}
                 ins = run.get("insights", {})
                 return {"run": query, "run_at": run.get("generated_at", ""),
-                        "open_questions": [q["question"] for q in ins.get("open_queries", []) if q.get("question")][:40],
-                        "pain_points": [" ".join(x for x in (p.get("title"), p.get("content_snippet")) if x)[:300]
-                                        for p in ins.get("pain_points", [])][:15],
+                        "open_questions": [q["question"] for q in ins.get("open_queries", [])
+                                           if q.get("question") and on_topic(q["question"], project)][:40],
+                        "pain_points": [text for text in (" ".join(x for x in (p.get("title"), p.get("content_snippet")) if x)[:300]
+                                                          for p in ins.get("pain_points", [])) if on_topic(text[:70], project)][:15],
                         "trending_topics": [t["term"] for t in ins.get("trending_topics", []) if t.get("term")][:20],
                         "results": run.get("total_results", 0)}
 
@@ -974,11 +996,17 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
             (trend_rows, trends_error), fresh_social, market = await asyncio.gather(trends_step(), social_step(), market_step())
             social = fresh_social
-            if body.social:  # the team's own last run adds its questions on top of the fresh one
-                saved = compact_social(body.social.model_dump())
+            team_runs = [body.social.model_dump()] if body.social else []
+            for rid in body.social_run_ids:  # saved Social listening runs of this project
+                run = await asyncio.to_thread(social_runs.get, rid)
+                if run and in_project(run):
+                    team_runs.append(run)
+            for one in team_runs:  # the team's own runs add their questions on top of the fresh one
+                saved = compact_social(one)
                 for key in ("open_questions", "pain_points", "trending_topics"):
                     social.setdefault(key, [])
-                    social[key] = list(dict.fromkeys([*social[key], *saved.get(key, [])]))
+                    extra = [x for x in saved.get(key, []) if key == "trending_topics" or on_topic(str(x)[:70], project)]
+                    social[key] = list(dict.fromkeys([*social[key], *extra]))
                 social.setdefault("run", saved.get("run"))
             market_brief = (market or {}).get("brief") or {}
             market_for_planner = {k: market_brief.get(k) for k in ("territory_summary", "languages", "events", "seasonal_context",
@@ -1006,6 +1034,15 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                         by=user["name"] if user else None, searches_used=len(demand), sources=sources,
                         languages=body.languages, research=research)
         return await asyncio.to_thread(blog_plans.save, plan)
+
+    @app.get("/api/blog-plans/{plan_id}/excel")
+    async def blog_plan_excel(plan_id: str) -> Response:
+        """The publishing-portal workbook with the calendar pre-filled, for Claude to complete with the skill."""
+        plan = await asyncio.to_thread(blog_plan_or_404, plan_id)
+        project = projects.find(plan.get("project_id") or projects.default_id) or {}
+        data = await asyncio.to_thread(excel_template, plan, project)
+        return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="{skill_name(plan, project)}-blogs.xlsx"'})
 
     @app.get("/api/blog-plans/{plan_id}/skill")
     async def blog_plan_skill(plan_id: str) -> Response:
@@ -1040,7 +1077,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                    "language_plan": body.language_plan, "regional_hook": body.regional_hook}
         async with blog_writers:
             try:
-                return await blogwriter.write_blog(S(), body.slot, context, refresh=body.refresh)
+                return await blogwriter.write_blog(S(), body.slot, context, refresh=body.refresh,
+                                                   clinic_facts=(projects.find(P()) or {}).get("clinic_facts") or "")
             except ScriptGenError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -1094,8 +1132,14 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers={"Content-Disposition": f'attachment; filename="content-plan-{name}-{month}.xlsx"'})
 
+    social_runs = SocialRunStore(table("social_runs"), folder=(audits_dir.parent / "social_runs") if audits_dir else None)
+
+    @app.get("/api/social-runs")
+    async def list_social_runs() -> dict:
+        return {"items": await asyncio.to_thread(social_runs.list, P(), projects.default_id)}
+
     @app.post("/api/search")
-    async def search(body: SearchBody) -> dict:
+    async def search(body: SearchBody, http_request: Request) -> dict:
         query, geo = body.query, None
         if body.location:
             place = resolve_place(body.location.replace(",", " "))
@@ -1111,6 +1155,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                 result = await Aggregator(S(), transport=transport).run(request, body.platforms)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        user = getattr(http_request.state, "user", None)
+        try:  # keep the insights for later planning; a failed save never costs the user their results
+            await asyncio.to_thread(social_runs.save, compact_run(result, project_id=P(), location=body.location,
+                                                                  by=user["name"] if user else None))
+        except Exception:  # noqa: BLE001
+            logging.getLogger("server").warning("social listening run not saved", exc_info=True)
         return with_manual_answers(result)
 
     @app.get("/api/manual-answers")
@@ -1138,6 +1188,17 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     # ------------------------------------------------------------ YouTube account (connect from the UI)
 
+    # YouTube and Google Analytics share one Google OAuth client and its registered callback; the sign-in's
+    # state says which one it was for.
+    analytics_states: set[str] = set()
+
+    def finish_google(query: dict[str, str]) -> str:
+        state = query.get("state", "")
+        if state in analytics_states:
+            analytics_states.discard(state)
+            return finish_analytics(query)
+        return finish_youtube(query)
+
     def finish_youtube(query: dict[str, str]) -> str:
         """Complete a sign-in from Google's callback; returns where to send the browser."""
         pending = sign_ins.take(query.get("state", ""))
@@ -1154,6 +1215,45 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         youtube_for(project_id or projects.default_id).save(got["refresh_token"], got["email"])
         return f"{return_to}/?youtube=connected#replies"
 
+    def finish_analytics(query: dict[str, str]) -> str:
+        pending = sign_ins.take(query.get("state", ""))
+        if not pending:
+            return "/?analytics=expired#analytics"
+        redirect, return_to, project_id = pending
+        if query.get("error") or not query.get("code"):
+            return f"{return_to}/?analytics=cancelled#analytics"
+        try:
+            got = exchange(S(), query["code"], redirect, transport=google_transport)
+        except YouTubeAuthError as exc:
+            logging.getLogger("server").warning("Google Analytics connect failed: %s", exc)
+            return f"{return_to}/?analytics=failed#analytics"
+        project_id = project_id or projects.default_id
+        analytics_for(project_id).save(got["refresh_token"], got["email"])
+        ga_reports.drop(project_id)
+        return f"{return_to}/?analytics=connected#analytics"
+
+    def google_sign_in(request: Request, kind: str) -> Response:
+        """Send the browser to Google; kind is 'youtube' or 'analytics' (where the result is shown)."""
+        page = "replies" if kind == "youtube" else "analytics"
+        if not client_configured(S()):
+            return RedirectResponse(f"/?{kind}=no-client#{page}", status_code=303)
+        base = str(request.base_url).rstrip("/")
+        own_callback = f"{base}/api/youtube/callback"
+        redirect = S().youtube_oauth_redirect_url or own_callback
+        cb, own = urlsplit(redirect), urlsplit(own_callback)
+        if (cb.hostname, cb.port) != (own.hostname, own.port) or cb.path != own.path:
+            if cb.hostname not in ("localhost", "127.0.0.1") or cb.scheme != "http":
+                return RedirectResponse(f"/?{kind}=bad-redirect#{page}", status_code=303)
+            try:  # registered for another local port (e.g. the marketing app): answer there for this sign-in
+                start_loopback(redirect, finish_google)
+            except YouTubeAuthError:
+                return RedirectResponse(f"/?{kind}=port-busy#{page}", status_code=303)
+        state = sign_ins.new(redirect, base, P())
+        if kind == "analytics":
+            analytics_states.add(state)
+            return RedirectResponse(ga.auth_url(S(), redirect, state), status_code=303)
+        return RedirectResponse(auth_url(S(), redirect, state), status_code=303)
+
     @app.get("/api/youtube/account")
     async def youtube_account() -> dict:
         youtube = youtube_for(P())
@@ -1163,31 +1263,87 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     @app.get("/api/youtube/connect", include_in_schema=False)
     async def youtube_connect(request: Request) -> Response:
-        if not client_configured(S()):
-            return RedirectResponse("/?youtube=no-client#replies", status_code=303)
-        base = str(request.base_url).rstrip("/")
-        own_callback = f"{base}/api/youtube/callback"
-        redirect = S().youtube_oauth_redirect_url or own_callback
-        cb, own = urlsplit(redirect), urlsplit(own_callback)
-        if (cb.hostname, cb.port) != (own.hostname, own.port) or cb.path != own.path:
-            if cb.hostname not in ("localhost", "127.0.0.1") or cb.scheme != "http":
-                return RedirectResponse("/?youtube=bad-redirect#replies", status_code=303)
-            try:  # registered for another local port (e.g. the marketing app): answer there for this sign-in
-                start_loopback(redirect, finish_youtube)
-            except YouTubeAuthError:
-                return RedirectResponse("/?youtube=port-busy#replies", status_code=303)
-        state = sign_ins.new(redirect, base, P())
-        return RedirectResponse(auth_url(S(), redirect, state), status_code=303)
+        return google_sign_in(request, "youtube")
 
     @app.get("/api/youtube/callback", include_in_schema=False)
     async def youtube_callback(request: Request) -> Response:
-        location = await asyncio.to_thread(finish_youtube, dict(request.query_params))
+        location = await asyncio.to_thread(finish_google, dict(request.query_params))
         return RedirectResponse(location, status_code=303)
 
     @app.delete("/api/youtube/account", status_code=204)
     async def youtube_disconnect() -> Response:
         youtube_for(P()).clear()
         return Response(status_code=204)
+
+    # ------------------------------------------------------------ Google Analytics (GA4, read-only)
+
+    @app.get("/api/analytics/account")
+    async def analytics_account() -> dict:
+        return {**analytics_for(P()).status(), "client_configured": client_configured(S()), "periods": list(ga.PERIODS)}
+
+    @app.get("/api/analytics/connect", include_in_schema=False)
+    async def analytics_connect(request: Request) -> Response:
+        return google_sign_in(request, "analytics")
+
+    @app.delete("/api/analytics/account", status_code=204)
+    async def analytics_disconnect() -> Response:
+        analytics_for(P()).clear()
+        ga_reports.drop(P())
+        return Response(status_code=204)
+
+    def ga_client() -> ga.AnalyticsClient:
+        token = analytics_for(P()).refresh_token
+        if not token:
+            raise HTTPException(status_code=409, detail="Connect Google Analytics for this project first.")
+        return ga.AnalyticsClient(S(), token, transport=google_transport)
+
+    @app.get("/api/analytics/properties")
+    async def analytics_properties() -> dict:
+        client = ga_client()
+        try:
+            found = await asyncio.to_thread(client.properties)
+        except ga.AnalyticsError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"properties": found}
+
+    class PropertyBody(BaseModel):
+        property_id: str = Field(min_length=1, max_length=40)
+
+    @app.put("/api/analytics/property")
+    async def analytics_property(body: PropertyBody) -> dict:
+        pid = ga.property_id(body.property_id)
+        if not pid:
+            raise HTTPException(status_code=422, detail="That isn't a Google Analytics property id.")
+        client = ga_client()
+        try:  # only a property this sign-in can actually read
+            found = {p["id"]: p for p in await asyncio.to_thread(client.properties)}
+        except ga.AnalyticsError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if pid not in found:
+            raise HTTPException(status_code=404, detail="The connected Google account can't read that property.")
+        account = analytics_for(P())
+        account.choose(pid, found[pid]["name"])
+        ga_reports.drop(P())
+        return account.status()
+
+    @app.get("/api/analytics/report")
+    async def analytics_report(days: int = 28, refresh: bool = False) -> dict:
+        status = analytics_for(P()).status()
+        pid = status.get("property_id")
+        if not pid:
+            raise HTTPException(status_code=409, detail="Choose a Google Analytics property first.")
+        if days not in ga.PERIODS:
+            raise HTTPException(status_code=422, detail=f"days must be one of {list(ga.PERIODS)}")
+        key = (P(), pid, days)
+        cached = None if refresh else ga_reports.get(key)
+        if cached is None:
+            client = ga_client()
+            try:
+                cached = {**await asyncio.to_thread(client.report, pid, days), "fetched_at": utc_now_iso()}
+            except ga.AnalyticsError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            ga_reports.put(key, cached)
+        return {**cached, "property_id": pid, "property_name": status.get("property_name")}
 
     # ------------------------------------------------------------ sign-in and accounts
 

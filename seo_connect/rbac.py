@@ -31,6 +31,7 @@ PAGES: list[tuple[str, str, str, int, tuple[str, ...]]] = [
     ("CAMPAIGNS_BLOGS", "Blog planner", "file-text", 23, ("VIEW", "RUN", "DELETE")),
     ("OPTIMIZATION_AUDIT", "Site audit", "shield-check", 30, ("VIEW", "RUN", "DELETE")),
     ("OPTIMIZATION_SCHEMA", "Schema & llms.txt", "code", 31, ("VIEW",)),
+    ("OPTIMIZATION_ANALYTICS", "Analytics", "bar-chart", 32, ("VIEW",)),
     ("USERS_USERS", "User Management", "users", 40, ("VIEW", "CREATE", "UPDATE", "DELETE")),
     ("USERS_ROLES", "Roles", "shield-check", 41, ("VIEW", "CREATE", "UPDATE", "DELETE", "ASSIGN_PERMISSION")),
     ("USERS_PROJECTS", "Projects", "layout-grid", 42, ("VIEW", "CREATE", "UPDATE", "DELETE")),
@@ -38,7 +39,8 @@ PAGES: list[tuple[str, str, str, int, tuple[str, ...]]] = [
 MODULES = {"RESEARCH": "Research", "CAMPAIGNS": "Campaigns", "OPTIMIZATION": "Optimization", "USERS": "User Management"}
 ALL_TAGS: tuple[str, ...] = tuple(f"{code}_{a}" for code, _, _, _, actions in PAGES for a in actions)
 TOOL_PAGES = ("RESEARCH_KEYWORDS", "RESEARCH_SOCIAL", "RESEARCH_TRENDS", "CAMPAIGNS_PLANNER", "CAMPAIGNS_CALENDAR",
-              "CAMPAIGNS_REPLIES", "CAMPAIGNS_BLOGS", "OPTIMIZATION_AUDIT", "OPTIMIZATION_SCHEMA")
+              "CAMPAIGNS_REPLIES", "CAMPAIGNS_BLOGS", "OPTIMIZATION_AUDIT", "OPTIMIZATION_SCHEMA",
+              "OPTIMIZATION_ANALYTICS")
 ROLE_TYPES = ("SUPER_ADMIN", "ADMIN", "MARKETER", "REVIEWER", "VIEWER")
 SUPER_ADMIN_TYPE = "SUPER_ADMIN"
 
@@ -404,6 +406,7 @@ ROUTES: list[tuple[str, str, str]] = [
     ("GET", r"/api/blog-plans/[^/]+", "CAMPAIGNS_BLOGS_VIEW"),
     ("POST", r"/api/blog-plans", "CAMPAIGNS_BLOGS_RUN"),
     ("GET", r"/api/blog-plans/[^/]+/skill", "CAMPAIGNS_BLOGS_VIEW"),
+    ("GET", r"/api/blog-plans/[^/]+/excel", "CAMPAIGNS_BLOGS_VIEW"),
     ("DELETE", r"/api/blog-plans/[^/]+/items/[^/]+", "CAMPAIGNS_BLOGS_DELETE"),
     ("DELETE", r"/api/blog-plans/[^/]+", "CAMPAIGNS_BLOGS_DELETE"),
     ("POST", r"/api/search", "RESEARCH_SOCIAL_RUN"),
@@ -414,6 +417,12 @@ ROUTES: list[tuple[str, str, str]] = [
     ("GET", r"/api/youtube/connect", "USERS_PROJECTS_UPDATE"),
     ("GET", r"/api/youtube/callback", "USERS_PROJECTS_UPDATE"),
     ("DELETE", r"/api/youtube/account", "USERS_PROJECTS_UPDATE"),
+    ("GET", r"/api/analytics/account", "OPTIMIZATION_ANALYTICS_VIEW"),
+    ("GET", r"/api/analytics/report", "OPTIMIZATION_ANALYTICS_VIEW"),
+    ("GET", r"/api/analytics/properties", "OPTIMIZATION_ANALYTICS_VIEW"),
+    ("GET", r"/api/analytics/connect", "USERS_PROJECTS_UPDATE"),
+    ("PUT", r"/api/analytics/property", "USERS_PROJECTS_UPDATE"),
+    ("DELETE", r"/api/analytics/account", "USERS_PROJECTS_UPDATE"),
     ("GET", r"/api/replies", "CAMPAIGNS_REPLIES_VIEW"),
     ("POST", r"/api/replies", "CAMPAIGNS_REPLIES_CREATE"),
     ("POST", r"/api/replies/[^/]+/draft", "CAMPAIGNS_REPLIES_UPDATE"),
@@ -446,7 +455,9 @@ ROUTES: list[tuple[str, str, str]] = [
 _COMPILED = [(m, re.compile(rf"^{p}/?$"), tag) for m, p, tag in ROUTES]
 # the role list is needed both to manage roles and to give people roles on the Users page
 ANY_OF = {("GET", "/api/rbac"): {"USERS_USERS_VIEW", "USERS_ROLES_VIEW"},
-          ("GET", "/api/roles"): {"USERS_USERS_VIEW", "USERS_ROLES_VIEW"}}
+          ("GET", "/api/roles"): {"USERS_USERS_VIEW", "USERS_ROLES_VIEW"},
+          # saved Social listening runs: listed on Social listening and offered in the Blog planner
+          ("GET", "/api/social-runs"): {"RESEARCH_SOCIAL_VIEW", "CAMPAIGNS_BLOGS_VIEW"}}
 
 
 def required(method: str, path: str) -> set[str] | None:
