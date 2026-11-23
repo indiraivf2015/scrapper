@@ -170,3 +170,66 @@ def test_skill_uses_the_clinic_facts_and_shows_the_human_voice_examples():
         assert must in md, must
     assert "Dhruv" not in CLINIC_FACTS["abha-surgy"]  # the test doctor record is not a real doctor
     assert "## Clinic facts" not in build_skill(plan, {"name": "X"})  # no facts, no section
+
+
+def test_skill_adds_slugs_internal_links_reviewer_line_and_a_worked_example():
+    from seo_connect.blogskill import REVIEWER_LINE, build_skill, day_slugs
+    topics = [topic("TOFU", "What an AMH test shows", "amh test"), topic("MOFU", "How to read your AMH test result", "amh result"),
+              topic("BOFU", "Your first IVF consultation at Abha Surgy", "first ivf consultation"),
+              topic("BOFU", "Your first IVF consultation at Abha Surgy", "first ivf consultation kolkata")]
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 25, "MOFU": 25, "BOFU": 50},
+                    topics=topics, by="x", searches_used=0, languages=["en", "bn"])
+    project = {"name": "Abha Surgy", "brand_name": "Abha Surgy Centre", "website": "https://www.abhasurgy.com",
+               "clinic_facts": "Book: https://www.abhasurgy.com/contact/book-consultation)"}
+    slugs = day_slugs(plan["items"])
+    assert len(set(slugs.values())) == len(plan["items"])  # repeated titles still get distinct slugs
+    assert all(len(s) <= 60 and not s.startswith(("your-", "the-", "a-")) for s in slugs.values())
+    md = build_skill(plan, project)
+    for s in slugs.values():
+        assert f"- **Slug:** `{s}`" in md
+    tofu = md.split("TOFU: What an AMH test shows")[1].split("#### Day")[0]
+    assert "**Link to (internal links):**" in tofu and "https://www.abhasurgy.com/blog/how-to-read-your-amh-test-result" in tofu
+    assert "`https://www.abhasurgy.com/contact/book-consultation`" in md  # site pages come from Clinic facts only
+    assert REVIEWER_LINE in md and "2 to 4 internal links" in md
+    assert "## A finished row" in md and "`bn_faq`** (the same pair in Bengali" in md
+    assert "—" not in md.split("## A finished row")[1].split("## Output format")[0]
+
+
+def test_excel_template_prefills_the_fixed_slugs():
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from seo_connect.blogskill import EXCEL_COLUMN_NAMES, day_slugs, excel_template
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 100, "MOFU": 0, "BOFU": 0},
+                    topics=[topic("TOFU", "The early signs of PCOS", "pcos signs")], by="x", searches_used=0)
+    rows = list(load_workbook(BytesIO(excel_template(plan, {}))).active.iter_rows(values_only=True))
+    assert rows[1][EXCEL_COLUMN_NAMES.index("slug")] == "early-signs-of-pcos" == next(iter(day_slugs(plan["items"]).values()))
+
+
+def test_ranking_pages_are_collected_once_and_shown_per_day():
+    import asyncio
+    from seo_connect.blogskill import build_skill, collect_serp
+    from seo_connect.serp import SerpResult
+
+    class FakeSerp:
+        calls = []
+
+        async def search(self, query, num=10):
+            self.calls.append(query)
+            if query == "pcos diet":
+                raise RuntimeError("quota")
+            return SerpResult(query=query, organic=[{"title": "PCOS signs | Some Hospital", "link": "https://www.example.org/pcos",
+                                                     "snippet": "Irregular periods and acne."}],
+                              people_also_ask=[{"question": "Can PCOS go away?"}])
+
+    plan = new_plan(project_id="abha-surgy", month="2026-12", place="Kolkata", mix={"TOFU": 100, "MOFU": 0, "BOFU": 0},
+                    topics=[topic("TOFU", "Early signs of PCOS", "PCOS signs"), topic("TOFU", "PCOS and food", "pcos diet")],
+                    by="x", searches_used=0)
+    fake = FakeSerp()
+    plan["serp"] = asyncio.run(collect_serp(plan, fake))
+    assert sorted(fake.calls) == ["pcos diet", "pcos signs"] and list(plan["serp"]) == ["pcos signs"]  # failure skipped
+    md = build_skill(plan, {"name": "Abha Surgy"})
+    day1 = md.split("TOFU: Early signs of PCOS")[1].split("#### Day")[0]
+    assert "Already ranking" in day1 and "(example.org): Irregular periods and acne." in day1 and "Can PCOS go away?" in day1
+    assert "PCOS signs / Some Hospital" in day1  # pipes cleaned so the Markdown stays intact
+    assert "Already ranking for the keyword" not in md.split("TOFU: PCOS and food")[1]
+    assert "look at the top 5 results" in md  # fallback when a day has no list

@@ -49,7 +49,9 @@ from seo_connect import db as database, regional_research, trends as trends_modu
 from seo_connect.scriptgen import ScriptGenError, generate_content
 from seo_connect import blogwriter
 from seo_connect.blogplans import DEFAULT_MIX, FUNNELS, BlogPlanStore, new_plan, on_topic, pick_topics, plan_topics
-from seo_connect.blogskill import LANG_NAMES, build_skill, excel_template, skill_name
+from seo_connect.blogskill import LANG_NAMES, build_skill, collect_serp, excel_template, skill_name
+from seo_connect.http import HttpClient
+from seo_connect.serp import SerpClient
 from seo_connect.socialruns import SocialRunStore, compact as compact_run
 from seo_connect.planner import clean_keyword, is_foreign
 from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
@@ -1049,6 +1051,15 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         """The plan as a Claude skill file: research, 30-day funnel calendar, human-voice and NMC writing rules."""
         plan = await asyncio.to_thread(blog_plan_or_404, plan_id)
         project = projects.find(plan.get("project_id") or projects.default_id) or {}
+        if "serp_at" not in plan:  # what already ranks per keyword: fetched once per plan, then kept on it
+            async with HttpClient(S(), transport=transport) as http:
+                client = SerpClient(S(), http)
+                if client.configured:
+                    async with searches:
+                        found = await collect_serp(plan, client)
+                    if found:  # all searches failed (quota, outage): try again on the next download
+                        plan["serp"], plan["serp_at"] = found, utc_now_iso()
+                        await asyncio.to_thread(blog_plans.save, plan)
         text = build_skill(plan, project)
         name = skill_name(plan, project)
         return Response(text, media_type="text/markdown; charset=utf-8",
