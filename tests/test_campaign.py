@@ -410,4 +410,32 @@ def test_campaign_funnel_mix_is_enforced_even_when_the_model_drifts():
     schema_item = stream.kwargs["output_config"]["format"]["schema"]["properties"]["items"]["items"]
     # a plain string keeps the plan schema under the API's grammar size limit; fix_funnels() corrects the value
     assert schema_item["properties"]["funnel"] == {"type": "string"} and "funnel" in schema_item["required"]
-    assert "funnel" not in stream.kwargs["output_config"]["format"]["schema"]["properties"]["ad_groups"]["items"]["properties"]
+    sent_schema = stream.kwargs["output_config"]["format"]["schema"]
+    assert "ad_groups" not in sent_schema["properties"] and "ad_groups" not in sent_schema["required"]
+    assert out["plan"]["ad_groups"] == []
+
+
+def test_each_request_sends_a_schema_small_enough_for_the_api_and_the_plan_is_completed_after():
+    from seo_connect.campaign import CAMPAIGN_SCHEMA, complete_plan, request_schema
+    content, ads = request_schema("instagram"), request_schema("google_ads")
+    # the full schema fails with "The compiled grammar is too large"; these two were checked against the API
+    assert "ad_groups" not in content["properties"] and content["properties"]["items"] == CAMPAIGN_SCHEMA["properties"]["items"]
+    group = ads["properties"]["ad_groups"]["items"]
+    assert "built_from" not in group["properties"] and "built_from" not in group["required"]
+    assert "funnel" not in group["properties"]
+    assert "built_from" in CAMPAIGN_SCHEMA["properties"]["ad_groups"]["items"]["properties"], "full shape unchanged"
+
+    plan = {"items": [{"week": 1, "built_from": {"keyword_source": "ivf cost", "trend_signal": "ivf cost +40%",
+                                                 "social_insight": ""}},
+                      {"week": 2, "built_from": {"keyword_source": "", "trend_signal": "", "social_insight": ""}}],
+            "ad_groups": [{"week": 1, "keywords": ["ivf cost"]}, {"week": 2, "keywords": ["[ivf delhi]"]},
+                          {"week": 5, "keywords": []}]}
+    complete_plan(plan, "google_ads")
+    assert plan["ad_groups"][0]["built_from"]["trend_signal"] == "ivf cost +40%"
+    assert plan["ad_groups"][1]["built_from"]["keyword_source"] == "[ivf delhi]"
+    assert plan["ad_groups"][2]["built_from"] == {"keyword_source": "", "trend_signal": "", "social_insight": ""}
+    assert plan["items"][1]["built_from"]["keyword_source"] == "", "items are not changed"
+
+    other = {"items": [], "ad_groups": [{"week": 1}]}
+    complete_plan(other, "instagram")
+    assert other["ad_groups"] == []

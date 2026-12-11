@@ -92,6 +92,41 @@ CAMPAIGN_SCHEMA: dict[str, Any] = {
     },
 }
 
+
+def _without(schema: dict[str, Any], key: str) -> dict[str, Any]:
+    return {**schema, "required": [k for k in schema["required"] if k != key],
+            "properties": {k: v for k, v in schema["properties"].items() if k != key}}
+
+
+# CAMPAIGN_SCHEMA is the full plan shape, but sent whole it fails with "The compiled grammar is too large". So each
+# request sends a smaller schema (both checked against the API): no ad_groups for content channels (they get []),
+# and for Google Ads, ad groups without built_from (each copies it from its week's landing-page slot).
+_AD_GROUP = CAMPAIGN_SCHEMA["properties"]["ad_groups"]["items"]
+REQUEST_SCHEMAS: dict[str, dict[str, Any]] = {
+    "content": _without(CAMPAIGN_SCHEMA, "ad_groups"),
+    "google_ads": {**CAMPAIGN_SCHEMA, "properties": {
+        **CAMPAIGN_SCHEMA["properties"],
+        "ad_groups": {"type": "array", "items": _without(_AD_GROUP, "built_from")}}},
+}
+
+
+def request_schema(channel: str) -> dict[str, Any]:
+    return REQUEST_SCHEMAS["google_ads" if channel == "google_ads" else "content"]
+
+
+def complete_plan(plan: dict[str, Any], channel: str) -> None:
+    """Fill in what request_schema() left out, so the plan has the full CAMPAIGN_SCHEMA shape."""
+    if channel != "google_ads":
+        plan["ad_groups"] = []
+        return
+    by_week = {i.get("week"): i.get("built_from") for i in plan.get("items", [])}
+    empty = {"keyword_source": "", "trend_signal": "", "social_insight": ""}
+    for g in plan.get("ad_groups", []):
+        bf = dict(by_week.get(g.get("week")) or empty)
+        if not bf.get("keyword_source") and g.get("keywords"):
+            bf["keyword_source"] = g["keywords"][0]
+        g.setdefault("built_from", bf)
+
 PLANNER_SYSTEM = NMC_RULES + """
 
 You are now planning, not writing final content. The marketing team writes the content; you give them a
@@ -368,7 +403,7 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
             model=settings.content_model, max_tokens=64000, betas=[FALLBACK_BETA], fallbacks="default",
             system=for_institution(PLANNER_SYSTEM, settings),
             output_config={"effort": settings.content_effort,
-                           "format": {"type": "json_schema", "schema": CAMPAIGN_SCHEMA}},
+                           "format": {"type": "json_schema", "schema": request_schema(channel)}},
             messages=[{"role": "user", "content": "Plan this regional campaign and return the JSON object.\n\n"
                        + json.dumps(request, ensure_ascii=False, indent=2)}],
         ) as stream:
@@ -394,6 +429,7 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
     except ValueError as exc:
         raise ScriptGenError("The model returned a malformed plan. Try again.") from exc
 
+    complete_plan(plan, channel)
     plan["items"] = sorted((i for i in plan["items"] if start <= i["date"] <= end), key=lambda i: i["date"])
     funnel = apply_funnels(plan, mix)
     copy = [{k: v for k, v in i.items() if k != "built_from"} for i in plan["items"]]  # quoted data, not copy
