@@ -408,4 +408,6 @@ def test_campaign_funnel_mix_is_enforced_even_when_the_model_drifts():
     assert out["funnel"] == {"TOFU": 5, "MOFU": 3, "BOFU": 2}
     assert out["plan"]["items"][9]["funnel"] == "TOFU"
     schema_item = stream.kwargs["output_config"]["format"]["schema"]["properties"]["items"]["items"]
-    assert schema_item["properties"]["funnel"]["enum"] == ["TOFU", "MOFU", "BOFU"] and "funnel" in schema_item["required"]
+    # a plain string keeps the plan schema under the API's grammar size limit; fix_funnels() corrects the value
+    assert schema_item["properties"]["funnel"] == {"type": "string"} and "funnel" in schema_item["required"]
+    assert "funnel" not in stream.kwargs["output_config"]["format"]["schema"]["properties"]["ad_groups"]["items"]["properties"]

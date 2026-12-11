@@ -106,8 +106,8 @@ class Settings:
     aws_bucket_name: str | None = None
     s3_key_prefix: str = "seo-connect"
     s3_public_base_url: str | None = None
-    content_model: str = "claude-opus-5-5"
-    content_effort: str = "medium"
+    content_model: str = "claude-sonnet-5-5"
+    content_effort: str = "low"
     brand_name: str | None = "Indira IVF"  # institution's legal/brand name, shown on every generated piece (NMC 8.3 i)
     specialty: str = "IVF and fertility care"  # what the institution does: AI prompts, planner topic, examples
     specialist: str = "fertility specialist"  # who people are told to consult for personal advice
@@ -205,8 +205,8 @@ class Settings:
             aws_bucket_name=_get("AWS_BUCKET_NAME"),
             s3_key_prefix=(_get("S3_KEY_PREFIX") or "seo-connect").strip("/"),
             s3_public_base_url=(_get("S3_PUBLIC_BASE_URL") or "").rstrip("/") or None,
-            content_model=_get("CONTENT_MODEL", "claude-opus-5-5"),
-            content_effort=_get("CONTENT_EFFORT", "medium"),
+            content_model=_get("CONTENT_MODEL", "claude-sonnet-5-5"),
+            content_effort=_get("CONTENT_EFFORT", "low"),
             brand_name=_get("BRAND_NAME", "Indira IVF"),
             specialty=_get("SPECIALTY", "IVF and fertility care"),
             specialist=_get("SPECIALIST", "fertility specialist"),

@@ -40,7 +40,9 @@ CAMPAIGN_CHANNELS: dict[str, dict[str, Any]] = {
 _S = {"type": "string"}
 _STRS = {"type": "array", "items": _S}
 _INT = {"type": "integer"}
-_FUNNEL = {"type": "string", "enum": list(FUNNELS)}
+# Plain string, not an enum: the plan schema sits near the API's limit for compiled output grammars ("The
+# compiled grammar is too large"), and fix_funnels() already corrects any value that isn't TOFU / MOFU / BOFU.
+_FUNNEL = {"type": "string"}
 _BUILT_FROM = {"type": "object", "additionalProperties": False,
                "required": ["keyword_source", "trend_signal", "social_insight"],
                "properties": {"keyword_source": _S, "trend_signal": _S, "social_insight": _S}}
@@ -80,9 +82,10 @@ CAMPAIGN_SCHEMA: dict[str, Any] = {
             }}},
         "ad_groups": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["week", "funnel", "name", "theme", "keywords", "negative_keywords", "geo_targets", "schedule",
+            # no `funnel` here: apply_funnels() gives each ad group the stage of its week's slot
+            "required": ["week", "name", "theme", "keywords", "negative_keywords", "geo_targets", "schedule",
                          "headlines", "descriptions", "landing_page_brief", "nmc_notes", "built_from"],
-            "properties": {"week": _INT, "funnel": _FUNNEL, "name": _S, "theme": _S, "keywords": _STRS, "negative_keywords": _STRS,
+            "properties": {"week": _INT, "name": _S, "theme": _S, "keywords": _STRS, "negative_keywords": _STRS,
                            "geo_targets": _STRS, "schedule": _S, "headlines": _STRS, "descriptions": _STRS,
                            "landing_page_brief": _S, "nmc_notes": _S, "built_from": _BUILT_FROM},
         }},
@@ -103,7 +106,7 @@ content is Class A. Factual institutional information (address, services, timing
 only class that may carry the institution's contact as a CTA. Spread themes across the month; do not
 repeat a theme in consecutive slots. Dates must fall inside the month.
 
-Funnel: give every item (and ad group) a `funnel` stage and make its objective fit the stage. The request's
+Funnel: give every item a `funnel` stage, exactly TOFU, MOFU or BOFU, and make its objective fit the stage. The request's
 `funnel_slots` says how many slots each stage must get; follow it exactly.
 - TOFU (awareness / education): the audience is exploring a problem. Plain-language explanation of symptoms,
   causes, tests, myths and facts. Class A.
