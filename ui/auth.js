@@ -333,9 +333,105 @@ async function removePhoto() {
   }
 }
 
+// ---------------------------------------------------------------- Claude access (personal tokens for MCP)
+
+const tokens = { items: [], url: "" };
+
+function setupLines(url, token = "<your token>") {
+  const desktop = JSON.stringify({ mcpServers: { "seo-connect": { command: "npx",
+    args: ["-y", "mcp-remote", url, "--header", `Authorization: Bearer ${token}`] } } }, null, 2);
+  return {
+    code: `claude mcp add --transport http seo-connect ${url} --header "Authorization: Bearer ${token}"`,
+    desktop,
+  };
+}
+
+function copyButton(text, label = "Copy") {
+  return el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: async (e) => {
+    const b = e.currentTarget;
+    try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; }
+    setTimeout(() => { b.textContent = label; }, 1500);
+  } }, label);
+}
+
+function renderTokenHelp() {
+  const { code, desktop } = setupLines(tokens.url);
+  $("token-help-body").replaceChildren(
+    el("p", { class: "small" }, "Server address: ", el("code", {}, tokens.url)),
+    el("p", { class: "small" }, el("b", {}, "Claude Code"), ": run this in a terminal (put your token in place of <your token>):"),
+    el("pre", { class: "token-pre" }, code),
+    el("p", { class: "small" }, el("b", {}, "Claude Desktop"),
+      ": Settings → Developer → Edit config, add this to claude_desktop_config.json (needs Node.js), then restart Claude:"),
+    el("pre", { class: "token-pre" }, desktop),
+    el("p", { class: "muted small" }, "Then ask Claude, for example: “List my saved blog plans in SEO Connect and summarise the BOFU topics.” ",
+      "The address must be reachable from the computer running Claude: 127.0.0.1 only works on this server itself; "
+      + "teammates use the HTTPS address your admin puts in front of it."));
+}
+
+function renderTokens() {
+  $("token-rows").replaceChildren(...(tokens.items.length ? tokens.items.map((t) => el("tr", {},
+    el("td", {}, t.name), el("td", {}, el("code", {}, `…${t.hint}`)), el("td", {}, when(t.created_at)),
+    el("td", {}, when(t.last_used_at)),
+    el("td", {}, el("div", { class: "row-actions" },
+      el("button", { type: "button", class: "btn btn-ghost btn-sm danger", onclick: () => revokeToken(t) }, "Revoke"))))) :
+    [el("tr", {}, el("td", { colspan: "5", class: "muted center empty-row" }, "No tokens yet."))]));
+  renderTokenHelp();
+}
+
+async function loadTokens() {
+  try {
+    const data = await api("/api/tokens");
+    tokens.items = data.items || [];
+    tokens.url = data.mcp_url || `${location.origin}/mcp`;
+  } catch (error) {
+    tokens.items = [];
+    tokens.url = `${location.origin}/mcp`;
+    show($("token-msg"), error.message, true);
+  }
+  renderTokens();
+}
+
+async function createToken(event) {
+  event.preventDefault();
+  const name = $("token-name").value.trim();
+  if (!name) return show($("token-msg"), "Give the token a name, e.g. “Claude Desktop”.", true);
+  try {
+    const data = await api("/api/tokens", "POST", { name });
+    $("token-name").value = "";
+    show($("token-msg"), "");
+    const { code, desktop } = setupLines(data.mcp_url, data.token);
+    const box = $("token-new");
+    box.hidden = false;
+    box.replaceChildren(
+      el("p", {}, el("b", {}, "Copy your token now. "), "It won't be shown again."),
+      el("div", { class: "token-value" }, el("code", {}, data.token), copyButton(data.token)),
+      el("p", { class: "small" }, el("b", {}, "Claude Code:")), el("pre", { class: "token-pre" }, code), copyButton(code, "Copy command"),
+      el("p", { class: "small" }, el("b", {}, "Claude Desktop (claude_desktop_config.json):")), el("pre", { class: "token-pre" }, desktop),
+      copyButton(desktop, "Copy config"));
+    await loadTokens();
+  } catch (error) {
+    show($("token-msg"), error.message, true);
+  }
+}
+
+async function revokeToken(t) {
+  if (!await confirmDialog({ title: `Revoke “${t.name}”?`, message: "Claude stops being able to read SEO Connect with this token at once.",
+    confirmText: "Revoke", danger: true })) return;
+  try {
+    await api("/api/tokens/revoke", "POST", { id: t.id });
+    $("token-new").hidden = true;
+    await loadTokens();
+  } catch (error) {
+    show($("token-msg"), error.message, true);
+  }
+}
+
 export function showAccount() {
   const user = session.user;
   if (!user) return;
+  $("token-new").hidden = true;
+  show($("token-msg"), "");
+  void loadTokens();
   show($("photo-msg"), "");
   renderPhoto();
   $("profile-name").value = user.name;
@@ -346,6 +442,7 @@ export function showAccount() {
 }
 
 function initAccount() {
+  $("token-form").addEventListener("submit", createToken);
   $("photo-upload").addEventListener("click", changePhoto);
   $("photo-remove").addEventListener("click", removePhoto);
   $("profile-form").addEventListener("submit", async (event) => {

@@ -15,8 +15,8 @@ CHANNEL_FILLS = {"blog": "E7F0FE", "youtube": "FDE8EA", "instagram": "F8E8F3", "
 
 PLAN_COLUMNS = [("date", "Date", 12), ("weekday", "Day", 6), ("channel_label", "Channel", 22), ("format", "Format", 12),
                 ("title", "Suggested title", 58), ("keyword", "Target keyword", 38), ("topic", "Topic cluster", 18),
-                ("intent", "Intent", 14), ("funnel", "Funnel stage", 14), ("popularity", "Popularity (1–2)", 14),
-                ("hashtags", "Hashtags", 48), ("status", "Status", 12)]
+                ("intent", "Intent", 14), ("funnel", "Funnel stage", 14), ("funnel_stage", "Funnel (TOFU/MOFU/BOFU)", 12),
+                ("popularity", "Popularity (1–2)", 14), ("hashtags", "Hashtags", 48), ("status", "Status", 12)]
 KEYWORD_COLUMNS = [("keyword", "Keyword", 48), ("group", "Group", 14), ("modifier", "Modifier", 18),
                    ("position", "Autocomplete rank", 18), ("intent", "Intent", 14), ("funnel", "Funnel stage", 14),
                    ("label", "Keyword label", 12), ("source", "Source", 10)]
@@ -93,6 +93,16 @@ def _sheet(wb: Workbook, title: str, columns: list[tuple[str, str, int]], rows: 
     return ws
 
 
+def funnel_code(funnel: Any) -> str:
+    """TOFU / MOFU / BOFU from a funnel value (awareness, consideration, decision)."""
+    f = str(funnel or "").lower()
+    if f.startswith(("decision", "purchase", "conversion", "bottom", "bofu", "action", "retention")):
+        return "BOFU"
+    if f.startswith(("consideration", "evaluation", "middle", "mofu", "interest")):
+        return "MOFU"
+    return "TOFU"
+
+
 def plan_to_xlsx(plan: dict[str, Any], keywords: list[dict[str, Any]], clusters: list[dict[str, Any]]) -> bytes:
     from datetime import date
 
@@ -104,6 +114,7 @@ def plan_to_xlsx(plan: dict[str, Any], keywords: list[dict[str, Any]], clusters:
         except ValueError:
             row["weekday"] = ""
         row.setdefault("status", "Planned")
+        row["funnel_stage"] = funnel_code(item.get("funnel"))
         items.append(row)
 
     wb = Workbook()

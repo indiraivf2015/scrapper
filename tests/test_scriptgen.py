@@ -84,3 +84,31 @@ def test_ai_assistant_questions_are_labelled_estimated_and_exported():
     assert out["questions"][1]["nmc_note"]  # "best" flagged
     rows = answersocrates_rows([{"source": "google", "keywords": [], "ai_questions": out}])
     assert {r["type"] for r in rows} == {"ai assistants (estimated)"}
+
+
+def test_brief_and_draft_are_two_small_requests_and_a_failed_draft_keeps_the_brief():
+    """One schema with both was too large for the API to compile; each request now has its own."""
+    from seo_connect.scriptgen import DRAFT_SCHEMA, OUTPUT_SCHEMA
+
+    draft = {"script": [{"scene": "0-3s Hook", "voiceover": "v", "on_screen_text": "o", "visual": "x"}],
+             "creative": {"headline": "h", "body_copy": "b. AI-assisted content", "cta_line": "c",
+                          "image_prompt": "p", "slides": []}}
+    replies = [json.dumps(content("How IVF works. AI-assisted content")), json.dumps(draft)]
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(stop_reason="end_turn", model="claude-opus-5-5",
+                               content=[SimpleNamespace(type="text", text=replies[len(calls) - 1])],
+                               usage=SimpleNamespace(input_tokens=10, output_tokens=20))
+
+    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
+    out = asyncio.run(generate_content(Settings(), ITEM, month="2026-12", region="Kolkata", client=client))
+    assert [c["output_config"]["format"]["schema"] for c in calls] == [OUTPUT_SCHEMA, DRAFT_SCHEMA]
+    assert "script" not in OUTPUT_SCHEMA["properties"] and "THE BRIEF" in calls[1]["messages"][0]["content"]
+    assert out["content"]["script"][0]["scene"] == "0-3s Hook" and out["usage"]["output_tokens"] == 40
+
+    replies[1] = "not json"  # the draft fails: the brief still comes back, with the reason
+    calls.clear()
+    out = asyncio.run(generate_content(Settings(), ITEM, month="2026-12", region="Kolkata", client=client))
+    assert out["content"]["title"] == "t" and "malformed" in out["content"]["draft_error"]

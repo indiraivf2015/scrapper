@@ -386,7 +386,9 @@ class RbacStore:
 
 SELF_SERVICE = {("GET", "/api/auth/me"), ("PUT", "/api/auth/me"), ("POST", "/api/auth/password"),
                 ("POST", "/api/auth/logout"), ("GET", "/api/projects"), ("GET", "/api/platforms"),
-                ("POST", "/api/auth/me/avatar"), ("DELETE", "/api/auth/me/avatar")}
+                ("POST", "/api/auth/me/avatar"), ("DELETE", "/api/auth/me/avatar"),
+                # personal access tokens for Claude (MCP): everyone manages their own
+                ("GET", "/api/tokens"), ("POST", "/api/tokens"), ("POST", "/api/tokens/revoke")}
 
 ROUTES: list[tuple[str, str, str]] = [
     ("POST", r"/api/keywords", "RESEARCH_KEYWORDS_RUN"),
@@ -399,9 +401,13 @@ ROUTES: list[tuple[str, str, str]] = [
     ("POST", r"/api/plan/xlsx", "CAMPAIGNS_CALENDAR_VIEW"),
     ("POST", r"/api/brief", "CAMPAIGNS_CALENDAR_RUN"),
     ("POST", r"/api/trends", "RESEARCH_TRENDS_RUN"),
+    ("GET", r"/api/trending", "RESEARCH_TRENDS_VIEW"),
     ("POST", r"/api/regional", "CAMPAIGNS_PLANNER_RUN"),
     ("POST", r"/api/campaign", "CAMPAIGNS_PLANNER_RUN"),
     ("POST", r"/api/campaign/blog", "CAMPAIGNS_PLANNER_RUN"),
+    ("GET", r"/api/campaigns", "CAMPAIGNS_PLANNER_VIEW"),
+    ("GET", r"/api/campaigns/[^/]+", "CAMPAIGNS_PLANNER_VIEW"),
+    ("DELETE", r"/api/campaigns/[^/]+", "CAMPAIGNS_PLANNER_RUN"),
     ("GET", r"/api/blog-plans", "CAMPAIGNS_BLOGS_VIEW"),
     ("GET", r"/api/blog-plans/[^/]+", "CAMPAIGNS_BLOGS_VIEW"),
     ("POST", r"/api/blog-plans", "CAMPAIGNS_BLOGS_RUN"),

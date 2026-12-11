@@ -76,3 +76,8 @@ export function describeError(detail) {
 let storageProject = "";
 export function setStorageProject(id) { storageProject = id || ""; }
 export const pkey = (key) => (storageProject ? `${key}@${storageProject}` : key);
+
+/** True when the server runs with --dummy-data (local demo): pages open pre-filled and run once. */
+let dummyAsked;
+export const dummyMode = () => (dummyAsked ||= fetch("/api/platforms").then((r) => r.json())
+  .then((d) => Boolean(d.dummy_data)).catch(() => false));

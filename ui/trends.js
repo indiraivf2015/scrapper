@@ -10,7 +10,67 @@ export function initTrends({ onPlan }) {
   st.onPlan = onPlan;
   $("tr-form").addEventListener("submit", (e) => { e.preventDefault(); run(); });
   $("tr-csv").addEventListener("click", exportCsv);
-  loadStates();
+  $("tr-now-refresh").addEventListener("click", () => loadTrending());
+  loadTrending();
+  loadStates().then(demo);
+}
+
+// ---- Trending now: what is spiking on any topic (Google searches, YouTube most popular, Reddit hot)
+const NOW_TABS = [["google", "Google searches"], ["youtube", "YouTube"], ["reddit", "Reddit"]];
+const now = { data: null, tab: "google" };
+
+async function loadTrending() {
+  $("tr-now-body").replaceChildren(el("p", { class: "muted" }, "Loading what's trending…"));
+  try {
+    const res = await fetch("/api/trending?geo=IN");
+    if (!res.ok) throw new Error(`Server error ${res.status}`);
+    now.data = await res.json();
+    renderTrending();
+  } catch (err) {
+    $("tr-now-body").replaceChildren(el("p", { class: "none" }, `Couldn't load trending topics. ${err.message}`));
+  }
+}
+
+function pickTrend(term) {
+  $("tr-keywords").value = term;
+  $("tr-form").requestSubmit();
+  $("tr-form").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderTrending() {
+  const d = now.data;
+  $("tr-now-tabs").replaceChildren(...NOW_TABS.map(([id, label]) => el("button", {
+    type: "button", class: "tab", role: "tab", "aria-selected": String(now.tab === id),
+    onclick: () => { now.tab = id; renderTrending(); },
+  }, label, el("span", { class: "n" }, (d[id] || []).length))));
+  const rows = d[now.tab] || [];
+  const fmt = new Intl.NumberFormat("en", { notation: "compact" });
+  const item = (r) => {
+    const term = r.title;
+    const meta = now.tab === "google" ? r.traffic ? `${r.traffic} searches` : ""
+      : now.tab === "youtube" ? `${fmt.format(r.views)} views · ${r.channel}`
+      : `${fmt.format(r.score)} upvotes · ${r.comments} comments`;
+    const news = now.tab === "google" && r.news?.[0] ? el("span", { class: "t-news" }, `${r.news[0].source ? r.news[0].source + ": " : ""}${r.news[0].title}`) : null;
+    return el("li", {}, el("span", {},
+      el("button", { type: "button", class: "linkish", title: "Show this trend over time", onclick: () => pickTrend(term) }, term), news),
+      el("span", { class: "t-meta" }, meta));
+  };
+  const note = [...(d.notes || [])].map((n) => el("p", { class: "muted small" }, n));
+  $("tr-now-body").replaceChildren(
+    rows.length ? el("ol", {}, ...rows.map(item)) : el("p", { class: "none" }, "Nothing available from this source right now."),
+    ...note);
+}
+
+/** --dummy-data mode: open the page already filled in (keywords, Udaipur, 12 months) so it never looks empty. */
+async function demo() {
+  try {
+    const info = await fetch("/api/platforms").then((r) => r.json());
+    if (!info.dummy_data || st.data) return;
+    $("tr-keywords").value = "ivf cost, iui, pcos";
+    const udaipur = [...$("tr-state").options].find((o) => o.value === "city|Rajasthan|Udaipur");
+    $("tr-state").value = udaipur ? udaipur.value : "Rajasthan";
+    run();
+  } catch { /* the page still works by hand */ }
 }
 
 /** Open the Trends page pre-filled (used from other pages). */

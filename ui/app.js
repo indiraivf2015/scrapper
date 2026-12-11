@@ -3,8 +3,8 @@
 
 import { $, LABELS, describeError, dot, download, el, label, link, slug, toCsv } from "./common.js";
 import { initExplore, routeExplore } from "./explore.js";
-import { initKeywords, startPlan } from "./keywords.js";
-import { initCampaign, refreshSources, saveSocialInsights } from "./campaign.js";
+import { demoPlan, initKeywords, startPlan } from "./keywords.js";
+import { demoCampaign, initCampaign, loadSaved as loadSavedCampaigns, refreshSources, saveSocialInsights } from "./campaign.js";
 import { initTrends } from "./trends.js";
 import { addToReplyQueue, initReplies, showReplies } from "./replies.js";
 import { bootAuth, canView, firstAllowedHash, showAccount, showUsers } from "./auth.js";
@@ -30,7 +30,7 @@ const state = {
   platforms: [],
   selected: new Set(Object.keys(LABELS)),
   payload: null,
-  filter: { platform: "all", type: "all", text: "", sort: "engagement" },
+  filter: { platform: "all", type: "all", text: "", sort: "engagement", sentiment: "all", when: "all" },
   shown: PAGE_SIZE,
   controller: null,
   timer: null,
@@ -76,6 +76,7 @@ async function loadPlatforms() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     state.platforms = data.platforms;
+    state.dummy = Boolean(data.dummy_data);
     if (!state.hadPrefs) {
       $("limit").value = data.defaults.limit;
       $("comments").value = data.defaults.comments;
@@ -89,6 +90,25 @@ async function loadPlatforms() {
     showNotice("Can't reach the server. Start it with: python server.py", true);
   }
   renderChips();
+  demoViews();
+}
+
+/** --dummy-data mode: whichever demo page is open fills itself in and runs once. */
+function demoViews() {
+  demoSearch();
+  if (location.hash === "#keywords") void demoPlan();
+  if (location.hash === "#campaign") void demoCampaign();
+}
+
+/** --dummy-data mode: Social listening opens already filled in and run (once), so it never looks empty. */
+function demoSearch() {
+  if (!state.dummy || state.demoRan || location.hash !== "#scan") return;
+  state.demoRan = true;
+  $("query").value ||= "ivf";
+  $("scan-location").value ||= "Udaipur";
+  for (const p of state.platforms) if (p.available) state.selected.add(p.name);
+  renderChips();
+  $("search-form").requestSubmit();
 }
 
 function renderChips() {
@@ -181,7 +201,8 @@ function showReport(payload) {
     return;
   }
   state.payload = payload;
-  state.filter = { platform: "all", type: "all", text: "", sort: "engagement" };
+  state.filter = { platform: "all", type: "all", text: "", sort: "engagement", sentiment: "all", when: "all" };
+  $("sentiment-filter").value = "all"; $("when-filter").value = "all"; $("sort").value = "engagement";
   state.shown = PAGE_SIZE;
   $("text-filter").value = "";
   $("sort").value = "engagement";
@@ -572,15 +593,37 @@ function filterByText(term) {
   $("results-section").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+const UNIT_MS = { second: 1e3, minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5, month: 2592e6, year: 31536e6 };
+
+/** When an item was published, in ms. Handles ISO dates, "Nov 5, 2026", and the relative text SERPs return
+ *  ("3 days ago", "2 hrs ago", "yesterday"). Unknown dates are 0, so they sort last under "Newest". */
+function publishedTime(value) {
+  if (!value) return 0;
+  const text = String(value).trim().toLowerCase();
+  const rel = /^(?:about |over |almost )?(\d+|an?|one)\s*(sec|second|min|minute|hr|hour|day|week|wk|month|mo|year|yr)s?\.?\s+ago$/.exec(text);
+  if (rel) {
+    const n = /^\d+$/.test(rel[1]) ? Number(rel[1]) : 1;
+    const u = { sec: "second", min: "minute", hr: "hour", wk: "week", mo: "month", yr: "year" }[rel[2]] || rel[2];
+    return Date.now() - n * UNIT_MS[u];
+  }
+  if (text === "just now" || text === "today") return Date.now();
+  if (text === "yesterday") return Date.now() - UNIT_MS.day;
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? 0 : t;
+}
+
 function filteredResults() {
-  const { platform, type, text, sort } = state.filter;
+  const { platform, type, text, sort, sentiment, when } = state.filter;
   const needle = text.trim().toLowerCase();
+  const cutoff = when === "all" ? 0 : Date.now() - Number(when) * 86400000;
+  const time = (r) => publishedTime(r.published_at);
   const items = state.payload.results.filter((r) =>
     (platform === "all" || r.platform === platform) &&
     (type === "all" || r.record_type === type) &&
+    (sentiment === "all" || (r.sentiment_label || "neutral") === sentiment) &&
+    (!cutoff || time(r) >= cutoff) &&  // undated items are not "recent": they drop out of a date window
     (!needle || `${r.title} ${r.content_snippet} ${r.author || ""}`.toLowerCase().includes(needle)));
 
-  const time = (r) => { const t = Date.parse(r.published_at); return Number.isNaN(t) ? 0 : t; };
   const sorters = {
     engagement: (a, b) => b.engagement_score - a.engagement_score,
     newest: (a, b) => time(b) - time(a),
@@ -665,7 +708,7 @@ function showView() {
     location.replace(firstAllowedHash());
     return;
   }
-  if (view === "campaign") refreshSources();
+  if (view === "campaign") { refreshSources(); void loadSavedCampaigns(); }
   if (view === "replies") showReplies();
   if (view === "account") showAccount();
   if (view === "users") showUsers();
@@ -708,7 +751,7 @@ function init() {
   initBlogPlanner();
   initAnalytics();
   $("oq-csv").addEventListener("click", exportOpenQueries);
-  window.addEventListener("hashchange", showView);
+  window.addEventListener("hashchange", () => { showView(); demoViews(); });
   showView();
 
   $("search-form").addEventListener("submit", runSearch);
@@ -723,6 +766,8 @@ function init() {
   });
   $("type-filter").addEventListener("change", (e) => { state.filter.type = e.target.value; state.shown = PAGE_SIZE; renderResults(); });
   $("sort").addEventListener("change", (e) => { state.filter.sort = e.target.value; renderResults(); });
+  $("sentiment-filter").addEventListener("change", (e) => { state.filter.sentiment = e.target.value; state.shown = PAGE_SIZE; renderResults(); });
+  $("when-filter").addEventListener("change", (e) => { state.filter.when = e.target.value; state.shown = PAGE_SIZE; renderResults(); });
   $("show-more").addEventListener("click", () => { state.shown += PAGE_SIZE; renderResults(); });
 
   $("dl-json").addEventListener("click", () =>

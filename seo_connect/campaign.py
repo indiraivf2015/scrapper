@@ -20,6 +20,7 @@ import anthropic
 import httpx
 
 from .config import Settings
+from .blogplans import DEFAULT_MIX, FUNNEL_GUIDE, FUNNELS, quotas
 from .geo import Territory
 from .regional import nmc_flags
 from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT as NMC_RULES, ScriptGenError, for_institution, post_check
@@ -39,6 +40,7 @@ CAMPAIGN_CHANNELS: dict[str, dict[str, Any]] = {
 _S = {"type": "string"}
 _STRS = {"type": "array", "items": _S}
 _INT = {"type": "integer"}
+_FUNNEL = {"type": "string", "enum": list(FUNNELS)}
 _BUILT_FROM = {"type": "object", "additionalProperties": False,
                "required": ["keyword_source", "trend_signal", "social_insight"],
                "properties": {"keyword_source": _S, "trend_signal": _S, "social_insight": _S}}
@@ -60,10 +62,10 @@ CAMPAIGN_SCHEMA: dict[str, Any] = {
         },
         "items": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["date", "week", "format", "title", "theme", "target_keyword", "regional_hook", "why_now",
-                         "nmc_class", "language", "built_from", "deliverable"],
+            "required": ["date", "week", "format", "funnel", "title", "theme", "target_keyword", "regional_hook",
+                         "why_now", "nmc_class", "language", "built_from", "deliverable"],
             "properties": {
-                "date": _S, "week": _INT, "format": _S, "title": _S, "theme": _S, "target_keyword": _S,
+                "date": _S, "week": _INT, "format": _S, "funnel": _FUNNEL, "title": _S, "theme": _S, "target_keyword": _S,
                 "regional_hook": _S, "why_now": _S, "built_from": _BUILT_FROM,
                 "nmc_class": {"type": "string", "enum": ["A", "B", "C"]},
                 "language": _S,
@@ -78,9 +80,9 @@ CAMPAIGN_SCHEMA: dict[str, Any] = {
             }}},
         "ad_groups": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["week", "name", "theme", "keywords", "negative_keywords", "geo_targets", "schedule",
+            "required": ["week", "funnel", "name", "theme", "keywords", "negative_keywords", "geo_targets", "schedule",
                          "headlines", "descriptions", "landing_page_brief", "nmc_notes", "built_from"],
-            "properties": {"week": _INT, "name": _S, "theme": _S, "keywords": _STRS, "negative_keywords": _STRS,
+            "properties": {"week": _INT, "funnel": _FUNNEL, "name": _S, "theme": _S, "keywords": _STRS, "negative_keywords": _STRS,
                            "geo_targets": _STRS, "schedule": _S, "headlines": _STRS, "descriptions": _STRS,
                            "landing_page_brief": _S, "nmc_notes": _S, "built_from": _BUILT_FROM},
         }},
@@ -100,6 +102,19 @@ search terms and audience questions. Greeting posts on festivals are Class C (wi
 content is Class A. Factual institutional information (address, services, timings) is Class B; it is the
 only class that may carry the institution's contact as a CTA. Spread themes across the month; do not
 repeat a theme in consecutive slots. Dates must fall inside the month.
+
+Funnel: give every item (and ad group) a `funnel` stage and make its objective fit the stage. The request's
+`funnel_slots` says how many slots each stage must get; follow it exactly.
+- TOFU (awareness / education): the audience is exploring a problem. Plain-language explanation of symptoms,
+  causes, tests, myths and facts. Class A.
+- MOFU (consideration / comparison / what to expect): the audience is weighing options. How to choose well,
+  what a process or cost line covers, options compared in general terms, questions to ask. Class A, or B for
+  the institution's own facts. No success rates, named-centre comparisons, testimonials or reviews.
+- BOFU (decision / how to start): the audience is ready to act. What the first consultation involves, what to
+  bring, how counselling and follow-ups work, how to reach the institution. Class B factual only: the
+  institution's contact is the only CTA allowed. No offers, discounts, urgency or doctor promotion.
+Festival and national-day greetings (Class C) are wishes only: mark them TOFU and give them no stage goal.
+Spread the stages across the month rather than clustering them.
 
 Google Ads (only when the channel is google_ads): put one ad group per week in `ad_groups` and leave
 `items` with one slot per ad group describing its landing page as the deliverable. Ads are Class B
@@ -274,12 +289,45 @@ def check_ads(ad_groups: list[dict[str, Any]]) -> list[dict[str, str]]:
     return problems
 
 
+def fix_funnels(items: list[dict[str, Any]], mix: dict[str, int]) -> dict[str, int]:
+    """Make every slot carry a valid funnel stage and the stage counts follow the mix (as closely as the Class C
+    greeting slots, which stay TOFU, allow). Moves the latest slots of an over-full stage to the nearest short one."""
+    target = quotas(len(items), mix)
+    for i in items:
+        i["funnel"] = i.get("funnel") if i.get("funnel") in FUNNELS else None
+        if i.get("nmc_class") == "C":
+            i["funnel"] = "TOFU"
+    for i in items:  # unset stages: fill the stage that is furthest below its quota
+        if i["funnel"] is None:
+            have = {f: sum(1 for x in items if x["funnel"] == f) for f in FUNNELS}
+            i["funnel"] = max(FUNNELS, key=lambda f: target[f] - have[f])
+    while True:
+        have = {f: sum(1 for x in items if x["funnel"] == f) for f in FUNNELS}
+        over = [f for f in FUNNELS if have[f] > target[f] and any(x["funnel"] == f and x.get("nmc_class") != "C" for x in items)]
+        under = [f for f in FUNNELS if have[f] < target[f]]
+        if not over or not under:
+            return have
+        src = max(over, key=lambda f: have[f] - target[f])
+        dst = min(under, key=lambda f: (abs(FUNNELS.index(f) - FUNNELS.index(src)), -(target[f] - have[f])))
+        movable = [x for x in items if x["funnel"] == src and x.get("nmc_class") != "C"]
+        max(movable, key=lambda x: x.get("date", ""))["funnel"] = dst
+
+
+def apply_funnels(plan: dict[str, Any], mix: dict[str, int]) -> dict[str, int]:
+    """fix_funnels on the plan's items; ad groups take the stage of the slot for their week (google_ads is 1:1)."""
+    counts = fix_funnels(plan["items"], mix)
+    by_week = {i.get("week"): i["funnel"] for i in plan["items"]}
+    for n, g in enumerate(plan.get("ad_groups", [])):
+        g["funnel"] = by_week.get(g.get("week")) or (plan["items"][n]["funnel"] if n < len(plan["items"]) else "TOFU")
+    return counts
+
+
 async def build_campaign(settings: Settings, territory: Territory, month: str, channel: str, per_week: int,
                          regional: dict[str, Any], keywords: list[dict[str, Any]],
                          questions: list[str] | None = None, topic: str = "IVF and fertility care",
                          client: anthropic.AsyncAnthropic | None = None, *, keyword_origin: str = "auto",
                          trends: dict[str, Any] | None = None, trends_error: str | None = None,
-                         social: dict[str, Any] | None = None) -> dict[str, Any]:
+                         social: dict[str, Any] | None = None, mix: dict[str, int] | None = None) -> dict[str, Any]:
     if channel not in CAMPAIGN_CHANNELS:
         raise ValueError(f"unknown channel {channel}")
     if client is None:
@@ -290,6 +338,7 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
     info = CAMPAIGN_CHANNELS[channel]
     start, end = month_dates(month)
     weeks = 5 if int(end[-2:]) > 28 else 4
+    mix = mix or dict(DEFAULT_MIX)
     keyword_list = _compact_keywords(keywords)
     trend_rows = compact_trends(trends)
     social_in = compact_social(social, questions)
@@ -300,6 +349,9 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
         "topic": topic, "territory": territory.to_dict(), "month": month, "date_range": [start, end],
         "channel": channel, "channel_label": info["label"], "formats": info["formats"],
         "slots": per_week * weeks if channel != "google_ads" else weeks,
+        "funnel_mix_percent": mix,
+        "funnel_slots": quotas(per_week * weeks if channel != "google_ads" else weeks, mix),
+        "funnel_guide": FUNNEL_GUIDE,
         "regional_research": regional.get("brief", {}),
         "keyword_research": keyword_list,
         "keyword_origin": "Keyword research results" if keyword_origin == "studio" else "automatic local search",
@@ -340,10 +392,11 @@ async def build_campaign(settings: Settings, territory: Territory, month: str, c
         raise ScriptGenError("The model returned a malformed plan. Try again.") from exc
 
     plan["items"] = sorted((i for i in plan["items"] if start <= i["date"] <= end), key=lambda i: i["date"])
+    funnel = apply_funnels(plan, mix)
     copy = [{k: v for k, v in i.items() if k != "built_from"} for i in plan["items"]]  # quoted data, not copy
     return {
         "territory": territory.to_dict(), "month": month, "channel": channel, "channel_label": info["label"],
-        "plan": plan,
+        "plan": plan, "funnel": funnel, "mix": mix,
         "auto_check": post_check({"items": copy, "strategy": plan["strategy"]}),
         "ads_check": check_ads(plan.get("ad_groups", [])),
         "source_check": check_sources(plan, keyword_list, trend_rows, social_in, trends_error),

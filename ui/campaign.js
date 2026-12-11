@@ -1,8 +1,9 @@
 // Indira campaigns > Campaign planner: territory + channel + month -> regional research -> calendar with briefs.
 
-import { $, describeError, download, el, link, pkey, slug, toCsv } from "./common.js";
+import { $, describeError, download, dummyMode, el, link, pkey, slug, toCsv } from "./common.js";
 import { studioKeywords } from "./keywords.js";
-import { projectHints } from "./auth.js";
+import { can, projectHints } from "./auth.js";
+import { confirmDialog } from "./dialog.js";
 import { blogBox, initBlogs, setupBlogs } from "./blogs.js";
 
 const SOCIAL_KEY = "seo-connect:social-insights";
@@ -15,8 +16,9 @@ const CHANNELS = [
   { id: "gbp", label: "Google Business Profile", perWeek: 2 },
   { id: "google_ads", label: "Google Ads (Search)", perWeek: 1 },
 ];
+const STAGES = { TOFU: "Top funnel", MOFU: "Middle funnel", BOFU: "Bottom funnel" };
 const IMPACT_ORDER = { high: 0, medium: 1, low: 2 };
-const st = { geo: null, busy: false, regional: null, result: null, ctrl: null };
+const st = { geo: null, busy: false, regional: null, result: null, ctrl: null, stage: "all" };
 
 export function initCampaign() {
   $("cp-channel").replaceChildren(...CHANNELS.map((c) => el("option", { value: c.id }, c.label)));
@@ -32,12 +34,42 @@ export function initCampaign() {
   for (const id of ["cp-zone", "cp-state", "cp-district"]) $(id).addEventListener("change", () => cascade(id));
   for (const id of ["cp-sub", "cp-village"]) $(id).addEventListener("input", updateSummary);
   $("cp-form").addEventListener("submit", (e) => { e.preventDefault(); void run(); });
+  for (const id of ["cp-tofu", "cp-mofu", "cp-bofu", "cp-per-week"]) $(id).addEventListener("input", renderSplit);
+  $("cp-channel").addEventListener("change", renderSplit);
+  renderSplit();
   $("cp-use-studio").addEventListener("change", refreshSources);
   $("cp-cancel").addEventListener("click", () => st.ctrl?.abort());
   $("cp-csv").addEventListener("click", exportCsv);
   $("cp-md").addEventListener("click", exportMarkdown);
   initBlogs();
-  void loadGeo();
+  st.geoReady = loadGeo();
+}
+
+
+function mix() {
+  const v = (id) => Math.max(0, Math.min(100, Number($(id).value) || 0));
+  return { TOFU: v("cp-tofu"), MOFU: v("cp-mofu"), BOFU: v("cp-bofu") };
+}
+
+/** Slots per stage, rounded like the server (largest remainder). */
+function quotas(count, m) {
+  const total = Object.values(m).reduce((a, b) => a + b, 0) || 100;
+  const raw = Object.fromEntries(Object.entries(m).map(([f, v]) => [f, (count * v) / total]));
+  const out = Object.fromEntries(Object.entries(raw).map(([f, v]) => [f, Math.floor(v)]));
+  const left = count - Object.values(out).reduce((a, b) => a + b, 0);
+  Object.keys(raw).sort((a, b) => (raw[b] - out[b]) - (raw[a] - out[a])).slice(0, left).forEach((f) => { out[f] += 1; });
+  return out;
+}
+
+function renderSplit() {
+  const m = mix();
+  const sum = m.TOFU + m.MOFU + m.BOFU;
+  const weeks = 4; // a typical month; the exact count follows the month chosen
+  const count = $("cp-channel").value === "google_ads" ? weeks : (Number($("cp-per-week").value) || 3) * weeks;
+  const q = quotas(count, m);
+  $("cp-split").textContent = sum
+    ? `About ${q.TOFU} top · ${q.MOFU} middle · ${q.BOFU} bottom funnel slots${sum !== 100 ? ` (percentages add up to ${sum}; they're scaled to 100)` : ""}`
+    : "Give at least one stage a percentage.";
 }
 
 async function loadGeo() {
@@ -64,6 +96,21 @@ async function loadGeo() {
   if (t.subdistrict) $("cp-sub").value = t.subdistrict;
   if (t.district && t.village) $("cp-village").value = t.village;
   updateSummary();
+}
+
+/** --dummy-data mode: the planner opens with Udaipur, Rajasthan chosen and the plan built once. */
+let demoCampaignRan = false;
+export async function demoCampaign() {
+  if (demoCampaignRan || !(await dummyMode())) return;
+  demoCampaignRan = true;
+  await st.geoReady;
+  if (!st.geo) return;
+  const zone = Object.entries(st.geo.zones).find(([, states]) => states.includes("Rajasthan"))?.[0] || "";
+  $("cp-zone").value = zone; cascade("cp-zone");
+  $("cp-state").value = "Rajasthan"; cascade("cp-state");
+  if ((st.geo.districts.Rajasthan || []).includes("Udaipur")) $("cp-district").value = "Udaipur";
+  cascade("cp-district");
+  $("cp-form").requestSubmit();
 }
 
 function cascade(changed) {
@@ -161,6 +208,66 @@ function studioMismatch(studio, t) {
     : `The Keyword research search was for ${studio.region}, not ${territoryLabel(t)}. Untick it to search this territory instead.`;
 }
 
+// ---------------------------------------------------------------- saved campaigns (per project)
+
+const saved = { items: [] };
+
+/** Saved campaigns of the current project (called when the page opens). */
+export async function loadSaved() {
+  try {
+    const res = await fetch("/api/campaigns");
+    if (!res.ok) throw new Error(`Server error ${res.status}`);
+    saved.items = (await res.json()).items || [];
+  } catch {
+    saved.items = [];
+  }
+  renderSaved();
+}
+
+function renderSaved() {
+  const items = saved.items;
+  $("cp-count-plans").textContent = items.length ? `(${items.length})` : "";
+  $("cp-history").replaceChildren(...(items.length ? items.map((h) => el("tr", {},
+    el("td", {}, el("button", { type: "button", class: "linkish", onclick: () => openSaved(h.id) },
+      h.month ? monthName(h.month) : "–")),
+    el("td", {}, h.channel_label || h.channel || ""),
+    el("td", {}, h.territory || "India"),
+    el("td", {}, el("span", { class: "funnel-mini" },
+      ...Object.keys(STAGES).map((f) => el("span", { class: `fm fg-${f.toLowerCase()}`, title: STAGES[f] }, `${f} ${h.funnel?.[f] ?? 0}`)))),
+    el("td", { class: "num" }, h.slots),
+    el("td", {}, `${new Date(h.created_at).toLocaleDateString()}${h.by ? ` · ${h.by}` : ""}`),
+    el("td", {}, el("div", { class: "row-actions" }, ...[
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openSaved(h.id) }, "Open"),
+      can("CAMPAIGNS_PLANNER_RUN") ? el("button", { type: "button", class: "btn btn-ghost btn-sm danger", onclick: () => deleteSaved(h) }, "Delete") : null,
+    ].filter(Boolean))))) : [el("tr", {}, el("td", { colspan: "7", class: "muted center empty-row" },
+      "No saved campaigns yet. Every calendar you build is saved here.")) ]));
+}
+
+async function openSaved(id) {
+  try {
+    const res = await fetch(`/api/campaigns/${encodeURIComponent(id)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(describeError(data.detail) || `Server error ${res.status}`);
+    st.result = data;
+    if (data.regional?.brief) { st.regional = data.regional; renderRegional(data.regional); }
+    renderCampaign(data, { fresh: false });
+    $("cp-result").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    note(err.message);
+  }
+}
+
+async function deleteSaved(h) {
+  if (!await confirmDialog({ title: "Delete this campaign?", message: `${h.channel_label || h.channel} · ${h.territory || "India"} · ${h.month ? monthName(h.month) : ""}. This can't be undone.`,
+    confirmText: "Delete", danger: true })) return;
+  const res = await fetch(`/api/campaigns/${encodeURIComponent(h.id)}`, { method: "DELETE" });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    note(describeError(data.detail) || `Server error ${res.status}`);
+  }
+  void loadSaved();
+}
+
 export function refreshSources() {
   const studio = studioKeywords();
   $("cp-use-studio-row").hidden = !studio;
@@ -199,6 +306,8 @@ async function run() {
     note("Village names can only contain letters, numbers, spaces and . , & ' ( ) / -");
     return;
   }
+  const m = mix();
+  if (!(m.TOFU + m.MOFU + m.BOFU)) { note("Give at least one funnel stage a percentage."); return; }
   savePrefs();
   note("");
   st.busy = true;
@@ -213,7 +322,7 @@ async function run() {
     const studio = $("cp-use-studio").checked ? studioKeywords() : null;
     const social = $("cp-use-social").checked ? socialInsights() : null;
     st.result = await post("/api/campaign", {
-      ...base, channel, per_week: Number($("cp-per-week").value) || 3,
+      ...base, channel, per_week: Number($("cp-per-week").value) || 3, mix: m,
       topic: $("cp-topic").value.trim() || projectHints().specialty, seed: $("cp-seed").value.trim() || projectHints().kw,
       keywords: studio ? studio.keywords.slice(0, 300) : [],
       social: social ? {
@@ -223,6 +332,7 @@ async function run() {
       } : null,
     });
     renderCampaign(st.result);
+    void loadSaved(); // the server saved it: show it under Saved campaigns
   } catch (err) {
     if (err.name !== "AbortError") {
       note(err.message === "Failed to fetch" ? "Can't reach the server. Is python server.py running?" : err.message);
@@ -275,11 +385,13 @@ function renderRegional(r) {
 
 // ---------------------------------------------------------------- campaign
 
-function renderCampaign(r) {
+/** fresh = just built: blog plans start writing every article at once; a saved plan opened later doesn't. */
+function renderCampaign(r, { fresh = true } = {}) {
   const p = r.plan;
   $("cp-result").hidden = false;
   $("cp-title").textContent = `${r.channel_label} · ${r.territory.label} · ${monthName(r.month)}`;
-  $("cp-plan-sub").textContent = `${p.items.length} slots${p.ad_groups.length ? ` · ${p.ad_groups.length} ad groups` : ""} · built from keyword research, Google Trends, social listening and regional research`;
+  const counts = Object.fromEntries(Object.keys(STAGES).map((f) => [f, p.items.filter((i) => i.funnel === f).length]));
+  $("cp-plan-sub").textContent = `${p.items.length} slots (${counts.TOFU} top · ${counts.MOFU} middle · ${counts.BOFU} bottom funnel)${p.ad_groups.length ? ` · ${p.ad_groups.length} ad groups` : ""} · built from keyword research, Google Trends, social listening and regional research`;
   $("cp-data-used").textContent = dataUsedLine(r.data_used);
   const s = p.strategy;
   const checks = [...r.auto_check.map((h) => `“${h.match}”: ${h.issue} (Cl. ${h.clause}). ${h.context}`),
@@ -294,11 +406,14 @@ function renderCampaign(r) {
         .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
 
   $("cp-items").replaceChildren(...p.items.map((it, i) => slotCard(it, i, r.channel === "blog")));
-  setupBlogs(r, { auto: true }); // blog plans: every slot is written in full straight away
+  st.stage = "all";
+  $("cp-funnel-filter").replaceChildren(...[["all", `All ${p.items.length}`], ...Object.entries(STAGES).map(([f, label]) => [f, `${label} ${counts[f]}`])]
+    .map(([f, label]) => el("button", { type: "button", "data-stage": f, "aria-pressed": String(f === "all"), onclick: () => filterStage(f) }, label)));
+  setupBlogs(r, { auto: fresh }); // new blog plans: every slot is written in full straight away
   $("cp-ads").hidden = !p.ad_groups.length;
   if (p.ad_groups.length) {
     $("cp-ads-body").replaceChildren(...p.ad_groups.map((g) => el("div", { class: "brief-card" },
-      el("h4", {}, `Week ${g.week}: ${g.name}`), el("p", {}, g.theme),
+      el("h4", {}, `Week ${g.week}: ${g.name} `, g.funnel ? el("span", { class: `slot-funnel fg-${g.funnel.toLowerCase()}` }, STAGES[g.funnel]) : ""), el("p", {}, g.theme),
       el("p", {}, el("strong", {}, "Keywords: "), g.keywords.join(", ")),
       el("p", {}, el("strong", {}, "Negative keywords: "), g.negative_keywords.join(", ")),
       el("p", {}, el("strong", {}, "Geo: "), g.geo_targets.join(", "), " · ", el("strong", {}, "Schedule: "), g.schedule),
@@ -310,6 +425,12 @@ function renderCampaign(r) {
       builtFromLine(g.built_from),
       el("p", { class: "muted" }, g.nmc_notes))));
   }
+}
+
+function filterStage(stage) {
+  st.stage = stage;
+  for (const b of $("cp-funnel-filter").children) b.setAttribute("aria-pressed", String(b.dataset.stage === stage));
+  for (const card of $("cp-items").children) card.hidden = stage !== "all" && card.dataset.funnel !== stage;
 }
 
 function dataUsedLine(d) {
@@ -337,10 +458,11 @@ function builtFromLine(b) {
 function slotCard(it, i, isBlog = false) {
   const d = it.deliverable;
   const list = (title, items) => items?.length ? [el("h5", {}, title), el("ul", {}, ...items.map((x) => el("li", {}, x)))] : [];
-  return el("details", { class: "slot", open: i < 2 },
+  return el("details", { class: "slot", open: i < 2, "data-funnel": it.funnel || "" },
     el("summary", {},
       el("span", { class: "slot-date" }, fmtDate(it.date)),
       el("span", { class: "slot-format" }, it.format),
+      it.funnel ? el("span", { class: `slot-funnel fg-${it.funnel.toLowerCase()}`, title: STAGES[it.funnel] }, STAGES[it.funnel]) : "",
       el("span", { class: "slot-title" }, it.title),
       el("span", { class: `badge cls-${it.nmc_class}` }, `Class ${it.nmc_class}`)),
     el("div", { class: "slot-body" },
@@ -368,7 +490,7 @@ function exportCsv() {
   const r = st.result;
   if (!r) return;
   const rows = r.plan.items.map((it) => ({
-    date: it.date, format: it.format, title: it.title, theme: it.theme, nmc_class: it.nmc_class,
+    date: it.date, format: it.format, funnel: it.funnel || "", title: it.title, theme: it.theme, nmc_class: it.nmc_class,
     target_keyword: it.target_keyword, language: it.language, why_now: it.why_now, regional_hook: it.regional_hook,
     objective: it.deliverable.objective, key_messages: it.deliverable.key_messages.join(" | "),
     questions_to_answer: it.deliverable.questions_to_answer.join(" | "), outline: it.deliverable.outline.join(" | "),
@@ -397,6 +519,7 @@ function exportMarkdown() {
   for (const it of p.items) {
     const d = it.deliverable;
     L.push(`### ${it.date} · ${it.format} · ${it.title} (Class ${it.nmc_class})`, "",
+      `- Funnel: ${it.funnel ? `${it.funnel} (${STAGES[it.funnel]})` : "none"}`,
       `- Why now: ${it.why_now}`, `- Regional hook: ${it.regional_hook}`, `- Target keyword: ${it.target_keyword || "none"}`,
       `- Built from: ${builtFrom(it.built_from) || "none"}`,
       `- Language: ${it.language}`, `- Objective: ${d.objective}`, "",
@@ -406,7 +529,7 @@ function exportMarkdown() {
       "**Evidence**", ...d.evidence.map((x) => `- ${x}`), "", `**KPIs:** ${d.kpis.join(", ")}`, "");
   }
   for (const g of p.ad_groups) {
-    L.push(`## Week ${g.week} ad group: ${g.name}`, "", `Keywords: ${g.keywords.join(", ")}`, `Negatives: ${g.negative_keywords.join(", ")}`,
+    L.push(`## Week ${g.week} ad group: ${g.name}`, "", `Funnel: ${g.funnel || "none"}`, `Keywords: ${g.keywords.join(", ")}`, `Negatives: ${g.negative_keywords.join(", ")}`,
       `Geo: ${g.geo_targets.join(", ")} · Schedule: ${g.schedule}`, `Built from: ${builtFrom(g.built_from) || "none"}`, "", "Headlines:", ...g.headlines.map((h) => `- ${h}`), "",
       "Descriptions:", ...g.descriptions.map((x) => `- ${x}`), "", `Landing page: ${g.landing_page_brief}`, "");
   }

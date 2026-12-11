@@ -1,7 +1,7 @@
 // SEO planner tab: keyword research → topic wheel → channel-wise monthly calendar.
 // All keyword text comes from Google autocomplete (external), so it is only inserted as text.
 
-import { $, describeError, download, el, pkey, slug, toCsv } from "./common.js";
+import { $, describeError, download, dummyMode, el, pkey, slug, toCsv } from "./common.js";
 import { articleView, downloadArticles, requestBlog } from "./blogs.js";
 import { can } from "./auth.js";
 
@@ -101,6 +101,18 @@ export function startPlan({ keyword, country, region }) {
   st.region = known && known !== "All India" ? known : null;
   $("region-input").value = region && !known ? region : "";
   setStep(2);
+}
+
+/** --dummy-data mode: the calendar opens with "ivf" in Udaipur filled in and built once. */
+let demoPlanRan = false;
+export async function demoPlan() {
+  if (demoPlanRan || !(await dummyMode())) return;
+  demoPlanRan = true;
+  $("kw-input").value = "ivf";
+  $("region-input").value = "Udaipur";
+  st.region = null;
+  setStep(2);
+  $("kw-form").requestSubmit();
 }
 
 /** Fill the shared <datalist>: every state, every city (labelled with its state) and the areas
@@ -387,10 +399,36 @@ function showTab(tab) {
 
 const iso = (y, m, d) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 
+// Funnel stage from the item's funnel value (awareness / consideration / decision); the raw value is kept.
+const FUNNEL_STAGES = [{ id: "Top", code: "TOFU", label: "Top funnel" }, { id: "Middle", code: "MOFU", label: "Middle funnel" },
+  { id: "Bottom", code: "BOFU", label: "Bottom funnel" }];
+
+function funnelStage(funnel) {
+  const f = String(funnel || "").toLowerCase();
+  if (/^(decision|purchase|conversion|bottom|bofu|action|retention)/.test(f)) return FUNNEL_STAGES[2];
+  if (/^(consideration|evaluation|middle|mofu|interest)/.test(f)) return FUNNEL_STAGES[1];
+  return FUNNEL_STAGES[0]; // awareness, unknown or empty
+}
+
+function funnelBadge(item) {
+  const s = funnelStage(item.funnel);
+  return el("span", { class: `badge b-funnel f-${s.code.toLowerCase()}`, title: `${s.label} (${item.funnel || "awareness"})` }, s.code);
+}
+
 function renderCalendar() {
   const { plan } = st.data;
   const [y, m] = plan.month.split("-").map(Number);
   $("cal-title").textContent = `Content plan · ${monthName(plan.month)}`;
+  const funnelPick = st.funnelFilter || "all";
+  const stageCount = { Top: 0, Middle: 0, Bottom: 0 };
+  for (const it of plan.items) stageCount[funnelStage(it.funnel).id]++;
+  const funnelChips = [{ id: "all", code: "", label: "All stages" }, ...FUNNEL_STAGES].map((s) =>
+    el("button", {
+      type: "button", class: "chip chip-funnel", "aria-pressed": String(funnelPick === s.id),
+      title: s.code ? `${s.label} (${s.code})` : "Show every funnel stage",
+      onclick: () => { st.funnelFilter = s.id; renderCalendar(); },
+    }, s.id === "all" ? "All stages" : `${s.id} (${s.code})`,
+    s.id === "all" ? el("span", { class: "note" }, plan.items.length) : el("span", { class: "note" }, stageCount[s.id])));
 
   $("cal-filters").replaceChildren(...CHANNELS.filter((c) => plan.summary[c.id]).map((c) =>
     el("button", {
@@ -399,11 +437,14 @@ function renderCalendar() {
         st.hiddenChannels.has(c.id) ? st.hiddenChannels.delete(c.id) : st.hiddenChannels.add(c.id);
         renderCalendar();
       },
-    }, el("span", { class: "sw-ch", "aria-hidden": "true" }), c.label, el("span", { class: "note" }, plan.summary[c.id]))));
+    }, el("span", { class: "sw-ch", "aria-hidden": "true" }), c.label, el("span", { class: "note" }, plan.summary[c.id]))),
+    el("span", { class: "muted", "aria-hidden": "true" }, "·"), ...funnelChips);
 
   const byDate = {};
   for (const item of plan.items) {
-    if (!st.hiddenChannels.has(item.channel)) (byDate[item.date] ||= []).push(item);
+    if (st.hiddenChannels.has(item.channel)) continue;
+    if (funnelPick !== "all" && funnelStage(item.funnel).id !== funnelPick) continue;
+    (byDate[item.date] ||= []).push(item);
   }
 
   const grid = el("div", { class: "cal-grid" });
@@ -473,7 +514,7 @@ function calendarCard(item) {
 }
 
 function cardBadges(item) {
-  const badges = [];
+  const badges = [funnelBadge(item)];
   if (item.kind === "event") badges.push(el("span", { class: `badge b-${item.event.kind}` },
     item.event.kind === "health" ? "Health day" : "Festival"));
   if (item.local) badges.push(el("span", { class: "badge b-local" }, "Local"));
@@ -510,6 +551,7 @@ function openItem(item) {
       row("Target keyword", item.keyword),
       row("Topic cluster", item.topic),
       row("Intent", `${item.intent} (${item.funnel})`),
+      row("Funnel stage", el("span", {}, funnelBadge(item), ` ${funnelStage(item.funnel).label}`)),
       row("Popularity", `${item.popularity} of 2 · from ${item.source === "youtube" ? "YouTube" : "Google"} autocomplete rank`),
       item.hashtags?.length ? row("Hashtags", item.hashtags.join(" ")) : [],
       item.local ? row("Local", "Uses a search people make in this region") : [],
@@ -685,7 +727,8 @@ function renderBrief(result) {
       el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(briefMarkdown(c), e.currentTarget) }, "Copy brief"),
       el("button", { type: "button", class: "btn btn-ghost", onclick: () => download(
         `${slug(`${st.openItem.date}-${st.openItem.channel}-${c.title}`)}-brief.md`, "text/markdown", briefMarkdown(c)) },
-        "Download .md")),
+        "Download .md"),
+      (c.script || []).length ? el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(scriptMarkdown(c, "##").join("\n"), e.currentTarget) }, "Copy script") : ""),
     sec("Goal", el("p", {}, el("strong", {}, c.title)), el("p", {}, c.objective),
       el("p", {}, el("strong", {}, "Audience: "), c.audience),
       el("p", {}, el("strong", {}, "Regional angle: "), c.regional_angle),
@@ -708,6 +751,8 @@ function renderBrief(result) {
       el("p", {}, `AI mark (if AI-made): ${v.ai_mark}`), el("p", {}, `Alt text: ${v.alt_text}`))),
     sec("Caption and CTA", el("p", {}, c.caption_direction), el("p", { class: "muted" }, c.hashtags.join(" ")),
       el("p", {}, el("strong", {}, "Allowed CTA: "), c.allowed_cta)),
+    scriptSection(c, sec),
+    creativeSection(c, sec),
     el("div", { class: "two-col" },
       c.sources_to_cite.length ? sec("Sources to cite", bullets(c.sources_to_cite)) : "",
       c.kpis.length ? sec("KPIs", bullets(c.kpis)) : ""),
@@ -715,6 +760,30 @@ function renderBrief(result) {
       el("li", { class: `ck-${x.status.replace("/", "").toLowerCase()}` }, `${x.status} · ${x.check} (Cl. ${x.clause})`)))),
     c.compliance.human_approval.length ? sec("Before publishing (human sign-off)", bullets(c.compliance.human_approval)) : "",
     el("p", { class: "muted small" }, `Planned by ${result.model}. AI-assisted: verify facts and placeholders, and get compliance sign-off. Not legal advice or NMC approval.`));
+}
+
+function scriptSection(c, sec) {
+  const script = c.script || [];
+  if (c.draft_error) return sec("Script and creative copy", el("p", { class: "nmc-warn" },
+    `The brief is ready, but the draft script couldn't be written: ${c.draft_error} Use “Regenerate brief” to try again.`));
+  if (!script.length) return "";
+  return sec("Script (draft for the team to edit)", el("div", { class: "table-wrap" }, el("table", { class: "script-table" },
+    el("thead", {}, el("tr", {}, ...["Scene", "Voiceover", "On-screen text", "Visual"].map((h) => el("th", {}, h)))),
+    el("tbody", {}, ...script.map((b) => el("tr", {},
+      el("td", { class: "nowrap" }, b.scene), el("td", {}, b.voiceover || ""), el("td", {}, b.on_screen_text || ""), el("td", {}, b.visual || "")))))));
+}
+
+function creativeSection(c, sec) {
+  const cr = c.creative;
+  if (!cr) return "";
+  return sec("Creative copy (draft)",
+    el("p", {}, el("strong", {}, cr.headline)),
+    el("p", { style: "white-space:pre-wrap" }, cr.body_copy),
+    el("p", {}, el("strong", {}, "CTA: "), cr.cta_line),
+    (cr.slides || []).length ? el("ol", {}, ...cr.slides.map((s) => el("li", {}, el("strong", {}, `${s.slide}: ${s.headline}. `), s.text))) : "",
+    el("p", {}, el("strong", {}, "Image prompt")),
+    el("pre", { class: "brief-card", style: "white-space:pre-wrap;user-select:all" }, cr.image_prompt),
+    el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(cr.image_prompt, e.currentTarget) }, "Copy image prompt"));
 }
 
 function briefMarkdown(c) {
@@ -733,9 +802,26 @@ function briefMarkdown(c) {
     "## Visual direction", `- Canvas: ${v.canvas}`, `- Look: ${v.look_and_feel}`, `- Motifs: ${v.motifs.join(", ")}`,
     `- Avoid: ${v.exclusions.join(", ")}`, `- AI mark: ${v.ai_mark}`, `- Alt text: ${v.alt_text}`, "",
     "## Caption and CTA", c.caption_direction, "", c.hashtags.join(" "), "", `Allowed CTA: ${c.allowed_cta}`, "",
+    ...scriptMarkdown(c, "##"),
     "## Sources", ...list(c.sources_to_cite), "", "## KPIs", ...list(c.kpis), "",
     "## Compliance checklist", ...c.compliance.checklist.map((x) => `- ${x.status}: ${x.check} (Cl. ${x.clause})`), "",
     "## Human sign-off", ...list(c.compliance.human_approval)].join("\n");
+}
+
+// Draft script and creative copy as markdown lines (older saved briefs have neither field).
+function scriptMarkdown(c, h = "##") {
+  const script = c.script || [];
+  const cr = c.creative;
+  const out = [];
+  if (script.length) {
+    out.push(`${h} Script`, ...script.map((b, i) => `${i + 1}. **${b.scene}**${b.voiceover ? `\n   - Voiceover: ${b.voiceover}` : ""}${b.on_screen_text ? `\n   - On-screen text: ${b.on_screen_text}` : ""}${b.visual ? `\n   - Visual: ${b.visual}` : ""}`), "");
+  }
+  if (cr) {
+    out.push(`${h} Creative copy`, `**Headline:** ${cr.headline}`, "", cr.body_copy, "", `**CTA:** ${cr.cta_line}`, "");
+    if ((cr.slides || []).length) out.push("**Slides**", ...cr.slides.map((s) => `- ${s.slide}: **${s.headline}**. ${s.text}`), "");
+    out.push("**Image prompt:**", cr.image_prompt, "");
+  }
+  return out;
 }
 
 async function copyBrief() {
@@ -954,7 +1040,7 @@ async function exportExcel() {
 
 function exportCsv() {
   const { plan, research } = st.data;
-  const rows = plan.items.map((it) => ({ ...it, hashtags: (it.hashtags || []).join(" ") }));
+  const rows = plan.items.map((it) => ({ ...it, funnel_stage: funnelStage(it.funnel).code, hashtags: (it.hashtags || []).join(" ") }));
   download(`content-plan-${slug(research.keyword)}-${plan.month}.csv`, "text/csv;charset=utf-8",
-    toCsv(rows, ["date", "channel_label", "format", "title", "keyword", "topic", "intent", "funnel", "popularity", "hashtags"]));
+    toCsv(rows, ["date", "channel_label", "format", "title", "keyword", "topic", "intent", "funnel", "funnel_stage", "popularity", "hashtags"]));
 }

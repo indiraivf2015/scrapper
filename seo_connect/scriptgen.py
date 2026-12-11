@@ -4,7 +4,10 @@ The marketing team writes the final video, blog or post. The brief tells them wh
 objective, hook options (also in the regional language), key messages, the audience questions to answer,
 an outline (scene beats for video, sections for a blog), must-include / avoid lists, visual direction
 (with the mandatory AI source mark when visuals are AI-made), caption direction, the only CTA NMC
-allows, sources and KPIs, plus a compliance checklist. A deterministic claim check
+allows, sources and KPIs, plus a compliance checklist. It also carries a ready-to-review draft: a
+`script` (timed voiceover / on-screen text / visual beats, one per slide for carousels, copy entries for
+posts) and `creative` copy (headline, body copy, CTA line, image prompt, slide texts) that the team edits.
+A deterministic claim check
 (`regional.nmc_flags`) then re-scans the copy-like fields, so a slip is surfaced even when the
 model marks itself compliant.
 
@@ -92,6 +95,8 @@ Always:
 _S = {"type": "string"}
 _STRS = {"type": "array", "items": _S}
 
+# The brief and its draft are asked for in two requests: one schema with both is too large for the API to
+# compile ("The compiled grammar is too large"), so each stays small.
 OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -152,6 +157,33 @@ OUTPUT_SCHEMA: dict[str, Any] = {
     },
 }
 
+DRAFT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["script", "creative"],
+    "properties": {
+        "script": {
+            "type": "array",
+            "items": {"type": "object", "additionalProperties": False,
+                      "required": ["scene", "voiceover", "on_screen_text", "visual"],
+                      "properties": {"scene": _S, "voiceover": _S, "on_screen_text": _S, "visual": _S}},
+        },
+        "creative": {
+            "type": "object", "additionalProperties": False,
+            "required": ["headline", "body_copy", "cta_line", "image_prompt", "slides"],
+            "properties": {
+                "headline": _S, "body_copy": _S, "cta_line": _S, "image_prompt": _S,
+                "slides": {
+                    "type": "array",
+                    "items": {"type": "object", "additionalProperties": False,
+                              "required": ["slide", "headline", "text"],
+                              "properties": {"slide": _S, "headline": _S, "text": _S}},
+                },
+            },
+        }
+    },
+}
+
 _FORMAT_GUIDE = {
     "Reel": "Instagram Reel, 30-45 s, 9:16 (1080x1920). Outline = 5-8 scene beats with seconds; hook lands in "
             "the first 2 seconds. Visual direction for the cover frame.",
@@ -204,8 +236,24 @@ def build_request(item: dict[str, Any], *, month: str | None, region: str | None
                                           for e in events],
     }
     return ("Write the deliverable brief for this calendar item: what the team's video, post or article must "
-            "achieve and contain. Do not write the finished piece. Follow the format guide and return the JSON "
-            "object.\n\n" + json.dumps(brief, ensure_ascii=False, indent=2))
+            "achieve and contain. A separate step writes the draft script and creative copy from it. Follow the "
+            "format guide and return the JSON object.\n\n" + json.dumps(brief, ensure_ascii=False, indent=2))
+
+
+def build_draft_request(request: str, brief: dict[str, Any]) -> str:
+    """Second step: the script and creative copy, written to the brief that was just planned."""
+    return ("Now write the ready-to-review draft the team will edit, following this brief exactly (its hooks, "
+            "key messages, outline, visual direction and allowed CTA). Two parts. "
+            "`script`: beats {scene, voiceover, on_screen_text, visual}; for Reel / Short / Long video a spoken "
+            "script with timings in the scene (e.g. '0-3s Hook'), for a Carousel one beat per slide ('Slide 2'), "
+            "for a static post, post or blog a short set of copy entries. `creative`: {headline, body_copy (the "
+            "full caption or post copy, ending with 'AI-assisted content'), cta_line (only the CTA NMC allows), "
+            "image_prompt (a text-to-image prompt that follows the visual rules: no real faces, the AI source "
+            "mark, no pink/blue cues, no logos), slides (one {slide, headline, text} per carousel slide, else an "
+            "empty list)}. Regional-language voiceover or copy needs an English back-translation in the same "
+            "text. Every NMC rule still applies. Return the JSON object.\n\n"
+            "THE CALENDAR ITEM:\n" + request.split("\n\n", 1)[-1] + "\n\nTHE BRIEF:\n"
+            + json.dumps(brief, ensure_ascii=False, indent=2))
 
 
 # Fields that list banned wording on purpose ("avoid: 'best'", negative keywords) are not checked.
@@ -242,6 +290,24 @@ async def generate_content(settings: Settings, item: dict[str, Any], *, month: s
 
     prompt = build_request(item, month=month, region=region, country=country, brand=settings.brand_name,
                            language=language)
+    content, response = await _ask(client, settings, prompt, OUTPUT_SCHEMA)
+    usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+    try:  # the draft is a bonus: if it fails, the brief is still worth showing
+        draft, draft_response = await _ask(client, settings, build_draft_request(prompt, content), DRAFT_SCHEMA)
+        content["script"], content["creative"] = draft.get("script") or [], draft.get("creative")
+        usage = {k: usage[k] + getattr(draft_response.usage, k) for k in usage}
+    except ScriptGenError as exc:
+        content["draft_error"] = str(exc)
+
+    hits = post_check(content)
+    if hits and content.get("compliance", {}).get("verdict") == "GREEN":
+        content["compliance"]["verdict"] = "AMBER"
+    return {"content": content, "auto_check": hits, "model": response.model, "usage": usage}
+
+
+async def _ask(client: anthropic.AsyncAnthropic, settings: Settings, prompt: str,
+               schema: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+    """One structured request; returns (parsed JSON, response) or raises a user-facing ScriptGenError."""
     try:
         response = await client.beta.messages.create(
             model=settings.content_model,
@@ -251,7 +317,7 @@ async def generate_content(settings: Settings, item: dict[str, Any], *, month: s
             cache_control={"type": "ephemeral"},
             system=for_institution(SYSTEM_PROMPT, settings),
             output_config={"effort": settings.content_effort,
-                           "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+                           "format": {"type": "json_schema", "schema": schema}},
             messages=[{"role": "user", "content": prompt}],
         )
     except anthropic.AuthenticationError as exc:
@@ -271,13 +337,7 @@ async def generate_content(settings: Settings, item: dict[str, Any], *, month: s
         raise ScriptGenError("The content was cut off (too long). Try again, or pick a shorter format.")
     text = next((b.text for b in response.content if b.type == "text"), "")
     try:
-        content = json.loads(text)
+        return json.loads(text), response
     except ValueError as exc:
         log.warning("unparseable content (request %s)", getattr(response, "_request_id", "?"))
         raise ScriptGenError("The model returned malformed content. Try again.") from exc
-
-    hits = post_check(content)
-    if hits and content.get("compliance", {}).get("verdict") == "GREEN":
-        content["compliance"]["verdict"] = "AMBER"
-    return {"content": content, "auto_check": hits, "model": response.model,
-            "usage": {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}}

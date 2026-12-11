@@ -11,6 +11,7 @@ configured, the same data comes from SerpApi's official Google Trends API instea
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import json
 import re
@@ -274,3 +275,63 @@ def _summary(keyword: str, values: list[int]) -> dict[str, Any]:
     direction = "rising" if change > 15 else "falling" if change < -15 else "steady"
     return {"keyword": keyword, "average": round(sum(values) / len(values), 1), "peak": max(values),
             "change_pct": round(change, 1), "direction": direction}
+
+
+_DUMMY_CITIES = ["Udaipur", "Jaipur", "Jodhpur", "Kota", "Ajmer", "Bikaner", "Alwar", "Bhilwara", "Sikar", "Chittorgarh"]
+_DUMMY_POINTS = {"day": 24, "week": 28, "month": 30, "quarter": 13, "year": 52, "5years": 60}
+_DUMMY_MODIFIERS = ["cost", "near me", "success rate", "best doctor", "price", "centre", "treatment", "reviews"]
+
+
+def dummy_trends(keywords: list[str], state: str | None = None, timeframe: str = "year",
+                 city: str | None = None) -> dict[str, Any]:
+    """Made-up, repeatable Trends data in the same shape as google_trends(), for local demos with no network."""
+    import math
+    import random
+    keywords = [k.strip() for k in keywords if k.strip()][:5]
+    if not keywords:
+        raise TrendsError("Give at least one keyword.")
+    n = _DUMMY_POINTS.get(timeframe, 52)
+
+    def rng(*parts: object) -> random.Random:
+        return random.Random(hashlib.sha256("|".join(map(str, parts)).encode()).hexdigest())
+
+    series = []
+    for k in keywords:
+        r = rng(k, state, timeframe)
+        base, slope, phase = r.randint(35, 60), r.uniform(-0.2, 0.5), r.uniform(0, 6)
+        series.append([max(0, min(100, round(base + slope * i + 12 * math.sin(i / 4 + phase) + r.uniform(-6, 6))))
+                       for i in range(n)])
+    peak = max(max(v) for v in series) or 1
+    series = [[round(x * 100 / peak) for x in v] for v in series]
+    today = datetime.date.today()
+    step = {"day": 1 / 24, "week": 0.25, "month": 1, "quarter": 7, "year": 7, "5years": 30}.get(timeframe, 7)
+    points = []
+    for i in range(n):
+        when = today - datetime.timedelta(days=round((n - 1 - i) * step))
+        points.append({"time": when.strftime("%d %b %Y"), "values": [v[i] for v in series]})
+
+    pool = _DUMMY_CITIES if state else sorted(STATE_CODES)[:25]
+    regions = [{"region": place, "values": [max(1, round(v[-1] * rng(k, place).uniform(0.5, 1.0)))
+                                             for k, v in zip(keywords, series)]} for place in pool]
+    if state and city and not any(_same_city(city, r["region"]) for r in regions):
+        regions.append({"region": city, "values": [round(v[-1] * 0.8) for v in series]})
+    regions = sorted(regions, key=lambda r: -max(r["values"]))
+
+    related = {}
+    for k in keywords:
+        r = rng("related", k)
+        top = [{"query": f"{k} {m}", "value": str(r.randint(30, 100))} for m in _DUMMY_MODIFIERS[:6]]
+        rising = [{"query": f"{k} {m}", "value": "Breakout" if i == 0 else f"+{r.randint(40, 900)}%"}
+                  for i, m in enumerate(_DUMMY_MODIFIERS[2:7])]
+        related[k] = {"top": sorted(top, key=lambda q: -int(q["value"])), "rising": rising}
+
+    result = {"keywords": keywords, "geo": geo_code(state), "state": state, "timeframe": timeframe, "points": points,
+              "summary": [_summary(k, v) for k, v in zip(keywords, series)], "by_region": regions[:25],
+              "related": related, "source": "Dummy data (not Google Trends)",
+              "note": "DUMMY DATA for local testing. Values are made up and repeatable.",
+              "fetched_at": int(clock.time()), "cached": False}
+    if not city:
+        return result
+    rank = next((i for i, r in enumerate(result["by_region"]) if _same_city(city, r["region"])), None)
+    return {**result, "city": city, "city_rank": None if rank is None else rank + 1,
+            "city_values": None if rank is None else result["by_region"][rank]["values"]}

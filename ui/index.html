@@ -437,6 +437,29 @@
         </form>
       </section>
     </div>
+    <section class="card" id="claude-access">
+      <h2 class="card-title">Claude access (MCP)</h2>
+      <p class="muted small">Let Claude read this tool's blog plans, campaign plans, keyword research, social listening and
+        trends. A token works as your account: the same projects and permissions, read-only. Keep it private like a
+        password and revoke it when you no longer need it.</p>
+      <form id="token-form" class="token-form" novalidate>
+        <label>Token name <input id="token-name" type="text" maxlength="60" placeholder="e.g. Claude Desktop" required></label>
+        <button class="btn btn-primary" type="submit">Create token</button>
+      </form>
+      <p id="token-msg" class="notice" hidden></p>
+      <div id="token-new" class="token-new" hidden></div>
+      <div class="table-wrap">
+        <table class="ex-table">
+          <thead><tr><th scope="col">Name</th><th scope="col">Ends in</th><th scope="col">Created</th><th scope="col">Last used</th>
+            <th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="token-rows"></tbody>
+        </table>
+      </div>
+      <details class="token-help">
+        <summary>How to connect Claude</summary>
+        <div id="token-help-body"></div>
+      </details>
+    </section>
   </main>
 
   <main class="wrap" id="users-view" hidden>
@@ -911,6 +934,14 @@
       <h1>Trends</h1>
       <p class="muted">How search interest changes over time and where it is highest (100 = peak).</p>
     </div>
+    <section id="tr-now" class="card">
+      <div class="card-head">
+        <div><h2>Trending now</h2><p id="tr-now-sub" class="card-sub muted">What people are searching and watching right now, on any topic. Pick one to see its trend.</p></div>
+        <div class="summary-actions"><button id="tr-now-refresh" class="btn btn-ghost" type="button">Refresh</button></div>
+      </div>
+      <div id="tr-now-tabs" class="tabs" role="tablist"></div>
+      <div id="tr-now-body" class="trending-list"><p class="muted">Loading what's trending…</p></div>
+    </section>
     <form id="tr-form" class="card search" autocomplete="off">
       <div class="form-grid">
         <label class="span-2">Keywords <span class="hint">(up to 5, comma-separated)</span>
@@ -978,6 +1009,13 @@
           <label>Seed keyword <input id="cp-seed" type="text" maxlength="60" value="" data-val="{kw}" data-ph="e.g. {kw}"></label>
           <label class="span-2">Topic focus <input id="cp-topic" type="text" maxlength="80" value="" data-val="{specialty}" data-ph="e.g. {specialty}"></label>
         </div>
+        <fieldset class="bp-mix">
+          <legend>Funnel mix <span class="hint muted">share of slots per stage</span></legend>
+          <label class="mix-field fg-tofu">Top funnel % <input id="cp-tofu" type="number" min="0" max="100" value="15"></label>
+          <label class="mix-field fg-mofu">Middle funnel % <input id="cp-mofu" type="number" min="0" max="100" value="35"></label>
+          <label class="mix-field fg-bofu">Bottom funnel % <input id="cp-bofu" type="number" min="0" max="100" value="50"></label>
+          <p id="cp-split" class="muted small bp-split"></p>
+        </fieldset>
       </div>
       <div class="step">
         <div class="step-head"><span class="step-num">3</span><h2>Data sources</h2></div>
@@ -1043,6 +1081,7 @@
       <section class="card">
         <h3>Calendar and deliverable briefs</h3>
         <p class="card-sub muted">Each slot says what the piece must achieve and contain. Your team writes the final content.</p>
+        <div id="cp-funnel-filter" class="seg cp-funnel-filter" role="group" aria-label="Filter by funnel stage"></div>
         <div id="cp-items" class="slots"></div>
       </section>
       <section id="cp-ads" class="card" hidden>
@@ -1051,6 +1090,18 @@
         <div id="cp-ads-body"></div>
       </section>
     </div>
+
+    <section class="card ex-history">
+      <div class="ex-history-head"><h2>Saved campaigns <span id="cp-count-plans" class="muted"></span></h2></div>
+      <div class="table-wrap">
+        <table class="ex-table">
+          <thead><tr><th scope="col">Month</th><th scope="col">Channel</th><th scope="col">Territory</th><th scope="col">Funnel</th>
+            <th scope="col" class="num">Slots</th><th scope="col">Created</th>
+            <th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody id="cp-history"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <main class="wrap" id="scan-view" hidden>
@@ -1188,6 +1239,20 @@
           <input id="text-filter" type="search" placeholder="Filter by text…">
           <label class="visually-hidden" for="type-filter">Record type</label>
           <select id="type-filter"></select>
+          <label class="visually-hidden" for="sentiment-filter">Sentiment</label>
+          <select id="sentiment-filter">
+            <option value="all">All sentiment</option>
+            <option value="positive">Positive</option>
+            <option value="neutral">Neutral</option>
+            <option value="negative">Negative</option>
+          </select>
+          <label class="visually-hidden" for="when-filter">Posted</label>
+          <select id="when-filter">
+            <option value="all">Any date</option>
+            <option value="1">Last 24 hours</option>
+            <option value="7">Last 7 days</option>
+            <option value="30">Last 30 days</option>
+          </select>
           <label class="visually-hidden" for="sort">Sort</label>
           <select id="sort">
             <option value="engagement">Most engagement</option>

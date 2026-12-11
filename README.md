@@ -97,6 +97,33 @@ Corporate networks that inspect HTTPS work out of the box: the app trusts the Wi
 | **Keyword calendar** | The quick, rule-based monthly calendar from keyword research, with state festivals, local-keyword priority and NMC reframing. "Generate brief" on any card gives the same kind of deliverable brief. |
 | **Reply queue** | Answer open questions as the official account (ORM). In Social listening > Open queries, open a question's answers (fetched, or pasted by hand when the site blocks reading) and click **Add to reply queue**. Each reply is drafted by Claude or written by hand, then approved by a named reviewer. Approval is refused unless the reply names `BRAND_NAME`, has no NMC claim patterns and no `[PLACEHOLDER]`s, and editing withdraws it. Approved replies are posted through the official API (Reddit thread/comment, YouTube video/comment, your own Facebook Page post or Instagram media) after a confirmation. Quora and Google have no posting API, so you copy those replies, post them by hand and click **Mark as posted**. Limits: one reply per question, at most `REPLY_DAILY_LIMIT` auto-posts per platform per day, no automatic retries (a timeout may mean the reply is live). Every step is logged in `data/replies.json`. Setup: see the "Reply queue" block in `.env.example`, and run `python scripts/youtube_oauth.py` once for YouTube. |
 
+## Claude access (MCP)
+
+Claude can read what the team saved through a read-only MCP server at `/mcp` on the same address as the app.
+
+1. Under **My account > Claude access**, create a token. It is shown once; only its hash is stored.
+2. Connect Claude with that token:
+   - Claude Code: `claude mcp add --transport http seo-connect https://<your address>/mcp --header "Authorization: Bearer <token>"`
+   - Claude Desktop: the card shows a `claude_desktop_config.json` entry (it uses `npx mcp-remote`, so Node.js is needed).
+3. Ask Claude, for example: "List my saved blog plans in SEO Connect and summarise the BOFU topics."
+
+| Tool | Returns |
+|------|---------|
+| `list_projects` | Projects the account can open, and the default |
+| `list_blog_plans`, `get_blog_plan` | Saved blog plans (TOFU / MOFU / BOFU topics, keywords, research) |
+| `list_campaigns`, `get_campaign` | Saved campaign plans (calendar, brief per slot, ad groups, checks) |
+| `list_keyword_research`, `get_keyword_research` | Saved keyword research runs (keywords, intent, funnel, clusters) |
+| `list_social_listening`, `get_social_listening` | Saved social listening runs (questions, pain points, topics, sentiment) |
+| `get_google_trends` | Live Google Trends for up to 5 keywords (needs the Trends *run* permission) |
+| `get_trending_now` | What is trending now: Google searches, YouTube, Reddit |
+
+- A token acts as the account that made it: same projects and permissions, read-only. It stops working when it is
+  revoked or the account is disabled or deleted.
+- Every campaign plan is now saved per project (Campaign planner > **Saved campaigns**).
+- `127.0.0.1` only works on the server itself. For teammates, use the HTTPS address nginx serves.
+- The claude.ai website's custom connectors expect OAuth sign-in, which this server doesn't offer; use Claude Code
+  or Claude Desktop.
+
 ## CLI (social listening only)
 
 ```bash

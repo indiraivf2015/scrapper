@@ -387,3 +387,25 @@ def test_campaign_endpoint_prefers_studio_keywords_and_survives_trends_failure(m
     too_many = client.post("/api/campaign", json={**base, "keywords": [{"keyword": "ivf"}] * 301})
     bad_brand = client.post("/api/campaign", json={**base, "keywords": [{"keyword": "ivf", "brand": "rival"}]})
     assert too_many.status_code == 422 and bad_brand.status_code == 422
+
+
+def test_campaign_funnel_mix_is_enforced_even_when_the_model_drifts():
+    item = {"week": 1, "format": "Reel", "title": "t", "theme": "t", "target_keyword": "ivf delhi", "funnel": "TOFU",
+            "regional_hook": "h", "why_now": "w", "nmc_class": "A", "language": "Hinglish", "deliverable": deliverable()}
+    items = [{**item, "date": f"2026-12-{d:02d}", "week": 1 + (d - 1) // 7} for d in range(1, 11)]
+    items[3]["funnel"] = "nonsense"
+    items[9].update(nmc_class="C", funnel="BOFU")  # greeting slots are always top funnel
+    plan = {"strategy": STRATEGY, "ad_groups": [], "items": items}
+    stream = FakeStream(plan)
+    client = block(beta=block(messages=block(stream=stream)))
+    out = asyncio.run(build_campaign(Settings(), territory_from({"state": "Delhi"}), "2026-12", "instagram", 3,
+                                     {"brief": BRIEF}, STUDIO, None, client=client,
+                                     mix={"TOFU": 50, "MOFU": 30, "BOFU": 20}))
+    sent = json.loads(stream.kwargs["messages"][0]["content"].split("\n\n", 1)[1])
+    assert sent["funnel_slots"] == {"TOFU": 8, "MOFU": 4, "BOFU": 3} and sent["slots"] == 15
+    stages = [i["funnel"] for i in out["plan"]["items"]]
+    assert {f: stages.count(f) for f in ("TOFU", "MOFU", "BOFU")} == {"TOFU": 5, "MOFU": 3, "BOFU": 2}
+    assert out["funnel"] == {"TOFU": 5, "MOFU": 3, "BOFU": 2}
+    assert out["plan"]["items"][9]["funnel"] == "TOFU"
+    schema_item = stream.kwargs["output_config"]["format"]["schema"]["properties"]["items"]["items"]
+    assert schema_item["properties"]["funnel"]["enum"] == ["TOFU", "MOFU", "BOFU"] and "funnel" in schema_item["required"]

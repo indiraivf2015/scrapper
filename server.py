@@ -43,7 +43,8 @@ from seo_connect.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_tre
 from seo_connect.geo import TerritoryError, territory_from
 from seo_connect.regional import resolve_place
 from seo_connect.regional_research import regional_brief
-from seo_connect.trends import TrendsError, google_trends
+from seo_connect.trending import dummy_trending, trending_now
+from seo_connect.trends import TrendsError, dummy_trends, google_trends
 from seo_connect.siteaudit import AuditError, audit_site
 from seo_connect import db as database, regional_research, trends as trends_module
 from seo_connect.scriptgen import ScriptGenError, generate_content
@@ -53,6 +54,9 @@ from seo_connect.blogskill import LANG_NAMES, build_skill, collect_serp, excel_t
 from seo_connect.http import HttpClient
 from seo_connect.serp import SerpClient
 from seo_connect.socialruns import SocialRunStore, compact as compact_run
+from seo_connect.campaigns import CampaignStore, prepare as prepare_campaign
+from seo_connect.apitokens import ApiTokenStore, TokenError, public as token_public
+from seo_connect.mcpserver import McpServer, Tool, ToolError
 from seo_connect.planner import clean_keyword, is_foreign
 from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
 from seo_connect.answer_writer import AiAnswers, answers_for
@@ -303,6 +307,14 @@ class CampaignBody(RegionalBody):
     questions: list[str] = Field(default_factory=list, max_length=60)  # older clients; social replaces it
     keywords: list[StudioKeyword] = Field(default_factory=list, max_length=300)  # Keyword research results
     social: SocialInsights | None = None
+    mix: dict[str, int] = Field(default_factory=lambda: dict(DEFAULT_MIX))  # funnel shares, as in the Blog planner
+
+    @field_validator("mix")
+    @classmethod
+    def _valid_mix(cls, value: dict[str, int]) -> dict[str, int]:
+        if set(value) - set(FUNNELS) or any(not 0 <= v <= 100 for v in value.values()) or not sum(value.values()):
+            raise ValueError("mix must give TOFU, MOFU and BOFU percentages")
+        return {f: int(value.get(f, 0)) for f in FUNNELS}
 
     @field_validator("questions")
     @classmethod
@@ -481,6 +493,25 @@ class ExportBody(BaseModel):
     clusters: list[dict] = Field(default_factory=list, max_length=500)
 
 
+class TokenBody(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class TokenRevokeBody(BaseModel):
+    id: str = Field(pattern=r"^[0-9a-f]{12}$")
+
+
+MCP_INSTRUCTIONS = (
+    "SEO Connect is a healthcare marketing team's research and planning tool. These tools read what the team "
+    "has saved in one project: blog plans (30 days of topics across the TOFU / MOFU / BOFU funnel), campaign "
+    "plans (a content calendar with a brief per slot), keyword research runs and social listening runs (audience "
+    "questions, pain points, trending topics, sentiment), plus live Google Trends and what is trending now. "
+    "Start with list_projects, then pass `project` to the other tools (the account's default project is used "
+    "when it is left out). The list_ tools return summaries with ids; the get_ tools return one item in full. "
+    "Everything is read-only. Content for publishing must follow the NMC advertising rules the plans already "
+    "carry (no success-rate claims, guarantees or testimonials), and a person signs off before anything is posted.")
+
+
 def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None,
                allowed_hosts: list[str] | None = None, store_dir: Path | None = None,
                manual_answers_file: Path | None = None, replies_file: Path | None = None,
@@ -538,6 +569,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     def in_project(item: dict | None) -> bool:
         """Saved before projects existed = belongs to the default project."""
+        if os.getenv("SEO_CONNECT_DUMMY_DATA") == "1":  # --dummy-data: every project shows the demo data
+            return item is not None
         return item is not None and (item.get("project_id") or projects.default_id) == P()
 
     replies = ReplyQueue(settings, replies_file, table=table("replies"), settings_for=settings_for)
@@ -691,6 +724,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             "serp_configured": bool(S().serp_provider),
             "content_writer": bool(S().anthropic_api_key),
             "brand_name": S().brand_name,
+            "dummy_data": os.getenv("SEO_CONNECT_DUMMY_DATA") == "1",
             "reply_posting": capabilities(S()),
             "campaign_channels": {k: v["label"] for k, v in CAMPAIGN_CHANNELS.items()},
         }
@@ -791,10 +825,19 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     async def trends(body: TrendsBody) -> dict:
         """Google Trends: relative interest over time, related searches and interest by region."""
         try:
+            if os.getenv("SEO_CONNECT_DUMMY_DATA") == "1":  # --dummy-data: local demo, no Google call
+                return dummy_trends(body.keywords, body.state, body.timeframe, body.city if body.state else None)
             return await google_trends(body.keywords, body.state, body.timeframe, serpapi_key=S().serpapi_api_key,
                                        city=body.city if body.state else None)
         except TrendsError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/trending")
+    async def trending(geo: str = "IN") -> dict:
+        """What is trending right now on any topic: Google searches, YouTube most popular, Reddit hot."""
+        if os.getenv("SEO_CONNECT_DUMMY_DATA") == "1":
+            return dummy_trending(geo)
+        return await trending_now(S(), geo, transport=transport)
 
     # ------------------------------------------------------------ site audit (SEO, GEO, AEO)
 
@@ -1093,8 +1136,30 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             except ScriptGenError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    campaigns = CampaignStore(table("campaigns"), folder=(audits_dir.parent / "campaigns") if audits_dir else None)
+
+    def campaign_or_404(plan_id: str) -> dict:
+        plan = campaigns.get(plan_id)
+        if plan is None or not in_project(plan):
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        return plan
+
+    @app.get("/api/campaigns")
+    async def list_campaigns() -> dict:
+        return {"items": await asyncio.to_thread(campaigns.list, P(), projects.default_id)}
+
+    @app.get("/api/campaigns/{plan_id}")
+    async def get_campaign(plan_id: str) -> dict:
+        return await asyncio.to_thread(campaign_or_404, plan_id)
+
+    @app.delete("/api/campaigns/{plan_id}", status_code=204)
+    async def delete_campaign(plan_id: str) -> Response:
+        campaign_or_404(plan_id)
+        await asyncio.to_thread(campaigns.delete, plan_id)
+        return Response(status_code=204)
+
     @app.post("/api/campaign")
-    async def campaign(body: CampaignBody) -> dict:
+    async def campaign(body: CampaignBody, http_request: Request) -> dict:
         """Regional research (cached) + keywords (Studio or a fresh search) + Google Trends + social listening
         -> Claude plan with a brief per slot. Trends and social listening are optional; a plan is never refused
         because one of them is missing."""
@@ -1126,11 +1191,19 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             result = await build_campaign(S(), territory, body.month, body.channel, body.per_week,
                                           regional_result, keywords, body.questions, body.topic,
                                           keyword_origin=origin, trends=trends_result, trends_error=trends_error,
-                                          social=body.social.model_dump() if body.social else None)
+                                          social=body.social.model_dump() if body.social else None,
+                                          mix=body.mix)
         except ScriptGenError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         result["regional"] = regional_result
         result["keyword_count"] = len(keywords)
+        user = getattr(http_request.state, "user", None)
+        try:  # every plan is kept per project (Saved campaigns, and Claude through MCP); a failed save never costs the plan
+            saved = await asyncio.to_thread(campaigns.save, prepare_campaign(result, project_id=P(),
+                                                                            by=user["name"] if user else None))
+            result["id"], result["created_at"] = saved["id"], saved["created_at"]
+        except Exception:  # noqa: BLE001
+            logging.getLogger("server").warning("campaign plan not saved", exc_info=True)
         return result
 
     @app.post("/api/plan/xlsx")
@@ -1725,6 +1798,174 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         reply_call(replies.delete, item_id)
         return Response(status_code=204)
 
+    # ------------------------------------------------------------ Claude access: personal tokens + MCP server
+
+    tokens = ApiTokenStore(table("api_tokens"), path=users_file.with_name("api_tokens.json") if users_file else None)
+
+    def mcp_url(request: Request) -> str:
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+        return f"{proto}://{request.headers.get('host') or request.url.netloc}/mcp"
+
+    def token_owner(request: Request) -> dict:
+        user = request.state.user
+        if not user:
+            raise HTTPException(status_code=400, detail="Tokens belong to an account: sign in to create one.")
+        return user
+
+    @app.get("/api/tokens")
+    async def list_tokens(request: Request) -> dict:
+        user = token_owner(request)
+        mine = await asyncio.to_thread(tokens.list, user["id"])
+        return {"items": [token_public(r) for r in mine], "mcp_url": mcp_url(request)}
+
+    @app.post("/api/tokens")
+    async def create_token(body: TokenBody, request: Request) -> dict:
+        user = token_owner(request)
+        try:
+            record, token = await asyncio.to_thread(tokens.create, user["id"], body.name)
+        except TokenError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"token": token, "item": token_public(record), "mcp_url": mcp_url(request)}
+
+    @app.post("/api/tokens/revoke", status_code=204)
+    async def revoke_token(body: TokenRevokeBody, request: Request) -> Response:
+        user = token_owner(request)
+        if not await asyncio.to_thread(tokens.revoke, user["id"], body.id):
+            raise HTTPException(status_code=404, detail="Token not found.")
+        return Response(status_code=204)
+
+    def mcp_project(caller: dict, ref: Any) -> dict:
+        """The project a tool reads: the one named (id or name) if the account can open it, else its default."""
+        mine = accessible_projects(caller)
+        if not mine:
+            raise ToolError("This account hasn't been given access to any project. Ask an admin.")
+        if ref:
+            want = str(ref).strip().casefold()
+            hit = next((p for p in mine if p["id"].casefold() == want or str(p.get("name", "")).casefold() == want), None)
+            if hit is None:
+                raise ToolError(f"No project '{ref}' that this account can open. Call list_projects for the ids.")
+            return hit
+        return next((p for p in mine if p["id"] == projects.default_id), mine[0])
+
+    def owned(item: dict | None, project: dict) -> bool:
+        return item is not None and (item.get("project_id") or projects.default_id) == project["id"]
+
+    PROJECT_ARG = {"project": {"type": "string", "description": "Project id or name from list_projects (optional)."}}
+    ID_ARG = {"id": {"type": "string", "description": "The id from the matching list_ tool."}}
+
+    async def t_projects(args: dict, caller: dict) -> dict:
+        return {"projects": [{k: p.get(k) for k in ("id", "name", "brand_name", "website", "specialty")}
+                             for p in accessible_projects(caller)], "default": mcp_project(caller, None)["id"]}
+
+    def lister(fn):
+        async def run(args: dict, caller: dict) -> dict:
+            project = mcp_project(caller, args.get("project"))
+            return {"project": project["id"], "items": await asyncio.to_thread(fn, project)}
+        return run
+
+    def getter(fn, what: str):
+        async def run(args: dict, caller: dict) -> dict:
+            project = mcp_project(caller, args.get("project"))
+            item = await asyncio.to_thread(fn, str(args["id"]))
+            if not owned(item, project):
+                raise ToolError(f"No {what} with id '{args['id']}' in project {project['id']}.")
+            return item
+        return run
+
+    def keyword_runs(project: dict) -> list[dict]:
+        return [s for s in store.list() if (s.get("project_id") or projects.default_id) == project["id"]]
+
+    async def t_trends(args: dict, caller: dict) -> dict:
+        keywords = [str(k).strip()[:80] for k in (args.get("keywords") or []) if str(k).strip()][:5]
+        if not keywords:
+            raise ToolError("Give 1 to 5 keywords.")
+        state, city = args.get("state") or None, args.get("city") or None
+        timeframe = args.get("timeframe") or "year"
+        for value in (state, city):
+            if value and not re.fullmatch(_PLACE, str(value)):
+                raise ToolError("State and city may only contain letters, spaces and . , & ' -")
+        project = mcp_project(caller, args.get("project"))
+        try:
+            if os.getenv("SEO_CONNECT_DUMMY_DATA") == "1":
+                return dummy_trends(keywords, state, timeframe, city if state else None)
+            return await google_trends(keywords, state, timeframe, serpapi_key=settings_for(project["id"]).serpapi_api_key,
+                                       city=city if state else None)
+        except TrendsError as exc:
+            raise ToolError(str(exc)) from exc
+
+    async def t_trending(args: dict, caller: dict) -> dict:
+        geo = str(args.get("country") or "IN")
+        if os.getenv("SEO_CONNECT_DUMMY_DATA") == "1":
+            return dummy_trending(geo)
+        return await trending_now(settings_for(mcp_project(caller, None)["id"]), geo, transport=transport)
+
+    perm = lambda *tags: frozenset(tags)  # noqa: E731 - any one of these permissions
+    mcp_server = McpServer("seo-connect", "1.0", MCP_INSTRUCTIONS, allowed=lambda user, tags: bool(tags & perms_of(user)), tools=[
+        Tool("list_projects", "The projects (brands / institutions) this account can open, and the default one.", t_projects),
+        Tool("list_blog_plans", "Saved blog plans of a project, newest first: month, place, topic count and funnel split.",
+             lister(lambda p: blog_plans.list(p["id"], projects.default_id)), PROJECT_ARG, permission=perm("CAMPAIGNS_BLOGS_VIEW")),
+        Tool("get_blog_plan", "One blog plan in full: every day's topic with its funnel stage (TOFU / MOFU / BOFU), title, "
+             "local-language title, target and secondary keywords, intent, angle, questions to answer, and the research "
+             "it was built from (searches, trends, social listening, local events).",
+             getter(blog_plans.get, "blog plan"), {**ID_ARG, **PROJECT_ARG}, ["id"], perm("CAMPAIGNS_BLOGS_VIEW")),
+        Tool("list_campaigns", "Saved campaign plans of a project, newest first: channel, territory, month, slot count and funnel split.",
+             lister(lambda p: campaigns.list(p["id"], projects.default_id)), PROJECT_ARG, permission=perm("CAMPAIGNS_PLANNER_VIEW")),
+        Tool("get_campaign", "One campaign plan in full: strategy, the calendar with a deliverable brief per slot (format, "
+             "funnel stage, keyword, hooks, outline, NMC class), Google Ads groups, compliance checks and the regional research.",
+             getter(campaigns.get, "campaign"), {**ID_ARG, **PROJECT_ARG}, ["id"], perm("CAMPAIGNS_PLANNER_VIEW")),
+        Tool("list_keyword_research", "Saved keyword research runs of a project, newest first: seed keyword, source, region and counts.",
+             lister(keyword_runs), PROJECT_ARG, permission=perm("RESEARCH_KEYWORDS_VIEW")),
+        Tool("get_keyword_research", "One keyword research run in full: every keyword with its group, modifier, search intent "
+             "and funnel stage, the topic clusters, and People also ask when it was collected.",
+             getter(store.get, "keyword research run"), {**ID_ARG, **PROJECT_ARG}, ["id"], perm("RESEARCH_KEYWORDS_VIEW")),
+        Tool("list_social_listening", "Saved social listening runs of a project, newest first: query, place, platforms and counts.",
+             lister(lambda p: social_runs.list(p["id"], projects.default_id)), PROJECT_ARG,
+             permission=perm("RESEARCH_SOCIAL_VIEW", "CAMPAIGNS_BLOGS_VIEW")),
+        Tool("get_social_listening", "One social listening run: open audience questions, pain points, trending topics and sentiment.",
+             getter(social_runs.get, "social listening run"), {**ID_ARG, **PROJECT_ARG}, ["id"],
+             perm("RESEARCH_SOCIAL_VIEW", "CAMPAIGNS_BLOGS_VIEW")),
+        Tool("get_google_trends", "Live Google Trends for up to 5 keywords: interest over time (100 = peak), summary per keyword "
+             "(rising / falling), interest by region and related top / rising searches. Uses the project's Trends quota.",
+             t_trends, {"keywords": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5},
+                        "state": {"type": "string", "description": "Indian state for a state-level view (optional)."},
+                        "city": {"type": "string", "description": "City inside that state to rank (optional)."},
+                        "timeframe": {"type": "string", "enum": ["day", "week", "month", "quarter", "year", "5years"]},
+                        **PROJECT_ARG}, ["keywords"], perm("RESEARCH_TRENDS_RUN")),
+        Tool("get_trending_now", "What is trending right now on any topic: Google searches (with news), YouTube most popular "
+             "and Reddit hot posts.", t_trending,
+             {"country": {"type": "string", "description": "Two-letter country code, default IN."}},
+             permission=perm("RESEARCH_TRENDS_VIEW")),
+    ])
+
+    def mcp_caller(request: Request) -> dict | None:
+        header = request.headers.get("authorization") or ""
+        token = header[7:].strip() if header[:7].lower() == "bearer " else None
+        user = users.find(tokens.user_for(token)) if token else None
+        return user if user and user.get("active") else None
+
+    @app.post("/mcp", include_in_schema=False)
+    async def mcp_endpoint(request: Request) -> Response:
+        caller = await asyncio.to_thread(mcp_caller, request)
+        if caller is None:
+            return JSONResponse({"error": "invalid_token",
+                                 "error_description": "Create a token under My account → Claude access, and send it as "
+                                                      "'Authorization: Bearer <token>'."},
+                                status_code=401, headers={"WWW-Authenticate": 'Bearer realm="SEO Connect"'})
+        try:
+            message = json.loads(await request.body())
+        except ValueError:
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                                status_code=400)
+        if isinstance(message, list):
+            answers = [a for m in message if (a := await mcp_server.handle(m, caller)) is not None]
+            return JSONResponse(answers) if answers else Response(status_code=202)
+        answer = await mcp_server.handle(message, caller)
+        return JSONResponse(answer) if answer is not None else Response(status_code=202)
+
+    @app.api_route("/mcp", methods=["GET", "DELETE"], include_in_schema=False)
+    async def mcp_no_stream() -> Response:
+        return Response(status_code=405, headers={"Allow": "POST"})
+
     app.mount("/static", StaticFiles(directory=UI_DIR), name="static")
     return app
 
@@ -1735,7 +1976,24 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--open", action="store_true", help="open the UI in your browser")
+    parser.add_argument("--no-login", action="store_true",
+                        help="local development only: skip sign-in (loopback host only)")
+    parser.add_argument("--dummy-data", action="store_true",
+                        help="local development only: Trends shows made-up data instead of calling Google")
     args = parser.parse_args()
+    if args.dummy_data:
+        os.environ["SEO_CONNECT_DUMMY_DATA"] = "1"
+        import importlib
+        import sys
+        sys.modules.setdefault("server", sys.modules[__name__])  # the dummy modules patch names imported into this module
+        for name in ("dummy_research", "dummy_campaign", "dummy_content"):
+            try:
+                importlib.import_module(f"seo_connect.{name}").install()
+            except ModuleNotFoundError as exc:
+                if exc.name != f"seo_connect.{name}":
+                    raise
+    if args.no_login and args.host not in _LOOPBACK:
+        raise SystemExit("--no-login is only allowed when listening on 127.0.0.1/localhost.")
     use_system_certificates()  # corporate HTTPS inspection: trust the Windows certificate store
 
     import uvicorn
@@ -1767,6 +2025,8 @@ def main() -> None:
     else:
         print("Database: none (DB_HOST not set) - using JSON files in data/")
     print(f"SEO Connect: {url}")
+    if args.no_login:
+        print("WARNING: sign-in is OFF (--no-login). Local development only.")
     if not UserStore(USERS_FILE, table=db.table("users") if db else None).count():
         print("No accounts yet. Open the page on this machine to create the first admin.")
     if args.open:
@@ -1774,7 +2034,7 @@ def main() -> None:
     uvicorn.run(create_app(settings, allowed_hosts=allowed, store_dir=DATA_DIR, db=db,
                            manual_answers_file=MANUAL_ANSWERS_FILE, replies_file=REPLIES_FILE,
                            ai_answers_file=AI_ANSWERS_FILE, youtube_account_file=YOUTUBE_ACCOUNT_FILE,
-                           users_file=USERS_FILE, audits_dir=AUDITS_DIR, roles_file=ROLES_FILE, projects_file=PROJECTS_FILE),
+                           require_login=not args.no_login, users_file=USERS_FILE, audits_dir=AUDITS_DIR, roles_file=ROLES_FILE, projects_file=PROJECTS_FILE),
                 host=args.host, port=args.port, log_level="warning")
 
 

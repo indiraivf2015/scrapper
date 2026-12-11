@@ -603,6 +603,10 @@ a.stat { text-decoration: none; display: grid; }
 .b-festival, .b-national { color: var(--fest); }
 .b-health { color: var(--health); }
 .b-local { color: var(--ok); }
+.b-funnel { font-weight: 600; letter-spacing: .03em; }
+.f-tofu { color: #1d6fa5; }
+.f-mofu { color: #8a5a00; }
+.f-bofu { color: #2e7d32; }
 .b-nmc { color: var(--warn); }
 .nmc-warn { color: var(--warn); background: var(--warn-soft); border-radius: 8px; padding: 8px 10px; margin: 4px 0; }
 .nmc-warn ul { margin: 6px 0 0; padding-left: 18px; }
@@ -948,6 +952,16 @@ body[data-auth="out"], body[data-auth="pending"] { padding-left: 0; }
 .account-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
 .card-title { font-size: 16px; margin: 0 0 14px; }
 .stack-form { display: grid; gap: 14px; }
+#claude-access { margin-top: 16px; }
+.token-form { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin: 12px 0; }
+.token-form label { display: grid; gap: 4px; min-width: 260px; }
+.token-new { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 10px 0; background: var(--surface-2); }
+.token-value { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.token-value code { user-select: all; word-break: break-all; }
+.token-pre { white-space: pre-wrap; word-break: break-all; user-select: all; font-size: 12px; background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 4px 0 8px; }
+.token-help { margin-top: 12px; }
+.token-help summary { cursor: pointer; font-weight: 600; }
 .stack-form label { display: grid; gap: 6px; font-size: 14px; font-weight: 500; color: #334155; }
 .stack-form label .hint { font-weight: 400; }
 .stack-form input, .stack-form select { width: 100%; height: 40px; }
@@ -2016,3 +2030,14 @@ body.nav-open .appbar { z-index: 1; }
 .ga-page { display: flex; flex-direction: column; gap: 2px; }
 .ga-page-title { font-weight: 600; }
 .ga-page .small { word-break: break-all; }
+
+/* Trends > Trending now */
+.trending-list { margin-top: 12px; }
+.trending-list ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 4px 24px; }
+.trending-list li { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line, #eee); }
+.trending-list .t-meta { color: var(--muted, #777); font-size: .85em; white-space: nowrap; }
+.trending-list .t-news { display: block; font-size: .82em; color: var(--muted, #777); }
+
+/* Campaign planner: funnel stage badge and filter */
+.slot-funnel { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: var(--fg-soft); color: var(--fg); white-space: nowrap; }
+.cp-funnel-filter { margin: 0 0 12px; flex-wrap: wrap; }
