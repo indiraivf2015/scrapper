@@ -58,3 +58,6 @@ class SearchRequest:
     geo_location: str | None = None
     # Only content from the last day / week / month / year (None = any time).
     time_range: str | None = None
+    # Newest first: fetch the latest posts and comments instead of the top-ranked ones, so fresh comments
+    # actually reach the results (sorting by date afterwards can't surface what was never fetched).
+    newest: bool = False

@@ -73,7 +73,7 @@ class YouTubeSource(Source):
             extra["publishedAfter"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
         search = await self._get(
             "search", part="snippet", q=request.query, type="video", maxResults=min(request.limit, 50),
-            order=self.settings.youtube_order, regionCode=self.settings.search_country.upper(),
+            order="date" if request.newest else self.settings.youtube_order, regionCode=self.settings.search_country.upper(),
             relevanceLanguage=self.settings.search_language, **extra,
         )
         ids = [i["id"]["videoId"] for i in search.get("items", []) if i.get("id", {}).get("videoId")]

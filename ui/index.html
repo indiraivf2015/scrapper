@@ -745,6 +745,15 @@
             <button id="cal-blog-html" class="btn btn-ghost btn-sm" type="button" disabled>Download all (.html)</button>
           </div>
         </div>
+        <div id="cal-briefs" class="cal-blogs" hidden>
+          <div><b>Scripts &amp; creatives</b> <span class="muted small">(reels, posts, videos, ads: script, headline, copy, slides, image prompt)</span>
+            <span id="cal-brief-progress" class="muted small" aria-live="polite"></span></div>
+          <div class="ex-actions">
+            <button id="cal-brief-all" class="btn btn-primary btn-sm" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN">Write all scripts &amp; creatives</button>
+            <button id="cal-brief-stop" class="btn btn-ghost btn-sm" type="button" hidden>Stop</button>
+            <button id="cal-brief-md" class="btn btn-ghost btn-sm" type="button" disabled>Download all (.md)</button>
+          </div>
+        </div>
         <div id="calendar" class="calendar"></div>
       </section>
 
@@ -936,7 +945,7 @@
     </div>
     <section id="tr-now" class="card">
       <div class="card-head">
-        <div><h2>Trending now</h2><p id="tr-now-sub" class="card-sub muted">What people are searching and watching right now, on any topic. Pick one to see its trend.</p></div>
+        <div><h2>Trending now</h2><p id="tr-now-sub" class="card-sub muted">What people are searching, posting and watching right now on Google, X, YouTube and Reddit, on any topic (not only health). Pick one to see its search trend.</p></div>
         <div class="summary-actions"><button id="tr-now-refresh" class="btn btn-ghost" type="button">Refresh</button></div>
       </div>
       <div id="tr-now-tabs" class="tabs" role="tablist"></div>
@@ -1082,7 +1091,7 @@
         <h3>Calendar and deliverable briefs</h3>
         <p class="card-sub muted">Each slot says what the piece must achieve and contain. Your team writes the final content.</p>
         <div id="cp-funnel-filter" class="seg cp-funnel-filter" role="group" aria-label="Filter by funnel stage"></div>
-        <div id="cp-items" class="slots"></div>
+        <div id="cp-items" class="bp-funnels"></div>
       </section>
       <section id="cp-ads" class="card" hidden>
         <h3>Google Ads: weekly ad groups</h3>
@@ -1139,6 +1148,12 @@
               <option value="week">Past week</option>
               <option value="month">Past month</option>
               <option value="year">Past year</option>
+            </select>
+          </label>
+          <label>Fetch
+            <select id="scan-order">
+              <option value="relevance">Top posts and comments</option>
+              <option value="newest">Newest posts and comments</option>
             </select>
           </label>
           <label class="span-2">Location <span class="hint">(optional: any state, district, city, area, tehsil / taluka or village in India)</span>
@@ -1262,6 +1277,9 @@
           </select>
         </div>
         <p id="result-count" class="muted result-count"></p>
+        <p id="newest-hint" class="notice small" hidden>This scan fetched the top-ranked posts and comments, so the
+          newest ones may be missing. For the latest comments, run the scan again with
+          <b>Options › Fetch › Newest posts and comments</b>.</p>
         <div id="result-list" class="result-list"></div>
         <button id="show-more" class="btn btn-ghost show-more" type="button" hidden>Show more</button>
       </section>

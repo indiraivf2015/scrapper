@@ -17,6 +17,12 @@ const CHANNELS = [
   { id: "google_ads", label: "Google Ads (Search)", perWeek: 1 },
 ];
 const STAGES = { TOFU: "Top funnel", MOFU: "Middle funnel", BOFU: "Bottom funnel" };
+// Same stage sections as the Blog planner: what each stage's content is for.
+const STAGE_GOALS = {
+  TOFU: { label: "TOFU · Awareness", goal: "Attract: plain-language education on symptoms, causes, tests and when to get checked. Festival greetings sit here." },
+  MOFU: { label: "MOFU · Consideration", goal: "Build trust: choosing a centre, costs explained, options compared, questions to ask." },
+  BOFU: { label: "BOFU · Conversion", goal: "Convert: the first consultation, documents, counselling, estimates, how to book." },
+};
 const IMPACT_ORDER = { high: 0, medium: 1, low: 2 };
 const st = { geo: null, busy: false, regional: null, result: null, ctrl: null, stage: "all" };
 
@@ -405,7 +411,17 @@ function renderCampaign(r, { fresh = true } = {}) {
           ["Posting", s.posting_guidance], ["Measure", s.measurement.join(" · ")]]
         .flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])));
 
-  $("cp-items").replaceChildren(...p.items.map((it, i) => slotCard(it, i, r.channel === "blog")));
+  // Grouped by funnel stage like the Blog planner; dates stay in order inside each stage.
+  let shown = 0;
+  $("cp-items").replaceChildren(...Object.keys(STAGE_GOALS).map((f) => {
+    const mine = p.items.filter((i) => (i.funnel || "TOFU") === f);
+    return el("section", { class: `bp-funnel fg-${f.toLowerCase()}`, "data-funnel": f },
+      el("div", { class: "bp-funnel-head" },
+        el("h3", {}, STAGE_GOALS[f].label, el("span", { class: "bp-count" }, mine.length)),
+        el("p", { class: "muted small" }, STAGE_GOALS[f].goal)),
+      mine.length ? el("div", { class: "slots bp-slots" }, ...mine.map((it) => slotCard(it, shown++, r.channel === "blog")))
+        : el("p", { class: "muted small bp-none" }, "No slots in this stage."));
+  }));
   st.stage = "all";
   $("cp-funnel-filter").replaceChildren(...[["all", `All ${p.items.length}`], ...Object.entries(STAGES).map(([f, label]) => [f, `${label} ${counts[f]}`])]
     .map(([f, label]) => el("button", { type: "button", "data-stage": f, "aria-pressed": String(f === "all"), onclick: () => filterStage(f) }, label)));
@@ -430,7 +446,7 @@ function renderCampaign(r, { fresh = true } = {}) {
 function filterStage(stage) {
   st.stage = stage;
   for (const b of $("cp-funnel-filter").children) b.setAttribute("aria-pressed", String(b.dataset.stage === stage));
-  for (const card of $("cp-items").children) card.hidden = stage !== "all" && card.dataset.funnel !== stage;
+  for (const section of $("cp-items").children) section.hidden = stage !== "all" && section.dataset.funnel !== stage;
 }
 
 function dataUsedLine(d) {

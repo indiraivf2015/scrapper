@@ -274,6 +274,33 @@ def test_reddit_falls_back_to_serp_without_api_keys():
     assert payload["platforms"]["reddit"]["status"] == "ok"
 
 
+@pytest.mark.parametrize("newest", [False, True])
+def test_reddit_newest_fetches_latest_comments(newest):
+    """'Newest' must change what is fetched (sort=new), not only how the fetched top comments are sorted."""
+    sorts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host, path = request.url.host, request.url.path
+        if host == "google.serper.dev":
+            return httpx.Response(200, json={"organic": [{"title": "IVF cost : r/india", "position": 1, "snippet": "s",
+                                                          "link": "https://www.reddit.com/r/india/comments/abc/ivf/"}]})
+        if host == "www.reddit.com" and path == "/comments/abc.json":
+            sorts.append(request.url.params["sort"])
+            comment = lambda body, score, ts: {"kind": "t1", "data": {  # noqa: E731
+                "body": body, "score": score, "created_utc": ts, "subreddit": "india", "permalink": f"/r/india/{body}/"}}
+            return httpx.Response(200, json=[
+                {"data": {"children": [{"kind": "t3", "data": {"id": "abc", "title": "IVF cost", "subreddit": "india",
+                                                                "permalink": "/r/india/comments/abc/ivf/"}}]}},
+                {"data": {"children": [comment("old-popular", 500, 1_600_000_000), comment("brand-new", 1, 1_800_000_000)]}}])
+        return httpx.Response(404)
+
+    payload = run(Aggregator(replace(BASE, serper_api_key="k"), transport=httpx.MockTransport(handler)).run(
+        SearchRequest("ivf", limit=3, comments_per_item=1, newest=newest), platforms=["reddit"]))
+    comments = [r["content_snippet"] for r in payload["results"] if r["record_type"] == "comment"]
+    assert sorts == ["new" if newest else "top"]
+    assert comments == ["brand-new" if newest else "old-popular"]
+
+
 def test_manual_answers_are_saved_and_attached_to_later_searches(tmp_path):
     from fastapi.testclient import TestClient
     from server import create_app

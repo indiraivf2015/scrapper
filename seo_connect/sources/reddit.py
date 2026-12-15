@@ -90,7 +90,8 @@ class RedditSource(Source):
         top = hits[: self.settings.reddit_comment_posts]
         if top and request.comments_per_item > 0:
             enriched = await asyncio.gather(
-                *(self._public_thread(h["id"], request.comments_per_item) for h in top), return_exceptions=True)
+                *(self._public_thread(h["id"], request.comments_per_item, request.newest) for h in top),
+                return_exceptions=True)
             for h, res in zip(top, enriched):
                 if isinstance(res, asyncio.CancelledError):
                     raise res
@@ -112,35 +113,39 @@ class RedditSource(Source):
             published_at=hit.get("date"), metrics={"rank": hit.get("position"), "subreddit": hit["subreddit"]},
         )
 
-    async def _public_thread(self, post_id: str, limit: int) -> tuple[Record | None, list[Record]]:
+    async def _public_thread(self, post_id: str, limit: int,
+                             newest: bool = False) -> tuple[Record | None, list[Record]]:
         data = await self.http.get_json(
             f"{PUBLIC}/comments/{post_id}.json", headers={"User-Agent": self.settings.reddit_user_agent},
-            params={"sort": "top", "limit": limit, "depth": 1, "raw_json": 1},
+            params={"sort": "new" if newest else "top", "limit": limit, "depth": 1, "raw_json": 1},
         )
         if not isinstance(data, list) or not data:
             raise RuntimeError("unexpected response shape")
         children = data[0].get("data", {}).get("children", [])
         post = children[0]["data"] if children and children[0].get("kind") == "t3" else None
         post_record = self._post_record(post) if post else None
-        return post_record, self._comment_records(data, post or {}, limit)
+        return post_record, self._comment_records(data, post or {}, limit, newest)
 
     # ------------------------------------------------------------ official API
 
     async def _collect_api(self, request: SearchRequest) -> list[Record]:
         listing = await self.http.get_json(
             f"{API}/search", use_proxy=False, headers=await self._headers(),
-            params={"q": request.query, "sort": self.settings.reddit_sort, "t": request.time_range or self.settings.reddit_time_filter,
+            params={"q": request.query, "sort": "new" if request.newest else self.settings.reddit_sort,
+                    "t": request.time_range or self.settings.reddit_time_filter,
                     "limit": min(request.limit, 100), "type": "link", "raw_json": 1},
         )
         posts = [c["data"] for c in listing.get("data", {}).get("children", []) if c.get("kind") == "t3"]
         records = [self._post_record(p) for p in posts]
 
         # Comments are where the pain points live: pull them for the most-discussed threads.
-        threads = sorted((p for p in posts if p.get("num_comments")), key=lambda p: p.get("score", 0), reverse=True)
+        # Newest first: the latest threads, whose comments are the freshest; otherwise the highest-scored ones.
+        rank = (lambda p: p.get("created_utc", 0)) if request.newest else (lambda p: p.get("score", 0))
+        threads = sorted((p for p in posts if p.get("num_comments")), key=rank, reverse=True)
         threads = threads[: self.settings.reddit_comment_posts]
         if threads and request.comments_per_item > 0:
             records += await self.settle(
-                (self._comments(p, request.comments_per_item) for p in threads), "reddit comments",
+                (self._comments(p, request.comments_per_item, request.newest) for p in threads), "reddit comments",
                 enrichment=True)
         return records
 
@@ -158,21 +163,21 @@ class RedditSource(Source):
             published_at=epoch_to_iso(post.get("created_utc")), author=post.get("author"), metrics=metrics,
         )
 
-    async def _comments(self, post: dict[str, Any], limit: int) -> list[Record]:
+    async def _comments(self, post: dict[str, Any], limit: int, newest: bool = False) -> list[Record]:
         data = await self.http.get_json(
             f"{API}/comments/{post['id']}", use_proxy=False, headers=await self._headers(),
-            params={"sort": "top", "limit": limit, "depth": 1, "raw_json": 1},
+            params={"sort": "new" if newest else "top", "limit": limit, "depth": 1, "raw_json": 1},
         )
-        return self._comment_records(data, post, limit)
+        return self._comment_records(data, post, limit, newest)
 
-    def _comment_records(self, data: Any, post: dict[str, Any], limit: int) -> list[Record]:
+    def _comment_records(self, data: Any, post: dict[str, Any], limit: int, newest: bool = False) -> list[Record]:
         children = data[1]["data"]["children"] if isinstance(data, list) and len(data) > 1 else []
         comments = [
             c["data"] for c in children
             if c.get("kind") == "t1" and not c["data"].get("stickied")
             and (c["data"].get("body") or "").strip() not in _DEAD_BODIES
         ]
-        comments.sort(key=lambda c: c.get("score", 0), reverse=True)
+        comments.sort(key=lambda c: c.get("created_utc" if newest else "score", 0), reverse=True)
 
         records = []
         for c in comments[:limit]:

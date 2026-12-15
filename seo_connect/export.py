@@ -17,6 +17,10 @@ PLAN_COLUMNS = [("date", "Date", 12), ("weekday", "Day", 6), ("channel_label", "
                 ("title", "Suggested title", 58), ("keyword", "Target keyword", 38), ("topic", "Topic cluster", 18),
                 ("intent", "Intent", 14), ("funnel", "Funnel stage", 14), ("funnel_stage", "Funnel (TOFU/MOFU/BOFU)", 12),
                 ("popularity", "Popularity (1–2)", 14), ("hashtags", "Hashtags", 48), ("status", "Status", 12)]
+SCRIPT_COLUMNS = [("date", "Date", 12), ("channel_label", "Channel", 20), ("format", "Format", 12),
+                  ("funnel_stage", "Funnel", 8), ("title", "Title", 40), ("hook", "Hook", 40), ("script", "Script", 80),
+                  ("headline", "Creative headline", 36), ("body_copy", "Body copy", 60), ("cta", "CTA line", 30),
+                  ("slides", "Slides", 60), ("image_prompt", "Image prompt", 60), ("nmc", "NMC check", 12)]
 KEYWORD_COLUMNS = [("keyword", "Keyword", 48), ("group", "Group", 14), ("modifier", "Modifier", 18),
                    ("position", "Autocomplete rank", 18), ("intent", "Intent", 14), ("funnel", "Funnel stage", 14),
                    ("label", "Keyword label", 12), ("source", "Source", 10)]
@@ -103,6 +107,34 @@ def funnel_code(funnel: Any) -> str:
     return "TOFU"
 
 
+def script_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per card that has a generated brief: its draft script and creative copy, flattened for a sheet."""
+    rows = []
+    for item in items:
+        c = (item.get("brief") or {}).get("content") or {}
+        if not c:
+            continue
+        cr = c.get("creative") or {}
+        hooks = c.get("hook_options") or []
+        rows.append({
+            "date": item.get("date"), "channel_label": item.get("channel_label"), "format": item.get("format"),
+            "funnel_stage": item.get("funnel_stage") or funnel_code(item.get("funnel")),
+            "title": c.get("title") or item.get("title"),
+            "hook": (hooks[0].get("english") if hooks and isinstance(hooks[0], dict) else "") or "",
+            "script": "\n".join(
+                f"{n}. {b.get('scene', '')}"
+                + "".join(f"\n   {label}: {b[k]}" for k, label in (("voiceover", "VO"), ("on_screen_text", "On screen"),
+                                                                     ("visual", "Visual")) if b.get(k))
+                for n, b in enumerate(c.get("script") or [], start=1)) or c.get("draft_error", ""),
+            "headline": cr.get("headline", ""), "body_copy": cr.get("body_copy", ""), "cta": cr.get("cta_line", ""),
+            "slides": "\n".join(f"{s.get('slide', '')}: {s.get('headline', '')}. {s.get('text', '')}"
+                                for s in cr.get("slides") or []),
+            "image_prompt": cr.get("image_prompt", ""),
+            "nmc": (c.get("compliance") or {}).get("verdict", ""),
+        })
+    return rows
+
+
 def plan_to_xlsx(plan: dict[str, Any], keywords: list[dict[str, Any]], clusters: list[dict[str, Any]]) -> bytes:
     from datetime import date
 
@@ -124,6 +156,12 @@ def plan_to_xlsx(plan: dict[str, Any], keywords: list[dict[str, Any]], clusters:
         rows = [i for i in items if i.get("channel") == channel]
         if rows:
             _sheet(wb, label, PLAN_COLUMNS, rows)
+    scripts = script_rows(sorted(items, key=lambda i: str(i.get("date", ""))))
+    if scripts:
+        ws = _sheet(wb, "Scripts & creatives", SCRIPT_COLUMNS, scripts)
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
     _sheet(wb, "Keywords", KEYWORD_COLUMNS, keywords)
     _sheet(wb, "Topic clusters", [("topic", "Topic", 22), ("size", "Keywords", 10), ("keywords", "All keywords", 120)],
            [{**c, "keywords": ", ".join(c.get("keywords", []))} for c in clusters])

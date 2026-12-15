@@ -16,7 +16,7 @@ export function initTrends({ onPlan }) {
 }
 
 // ---- Trending now: what is spiking on any topic (Google searches, YouTube most popular, Reddit hot)
-const NOW_TABS = [["google", "Google searches"], ["youtube", "YouTube"], ["reddit", "Reddit"]];
+const NOW_TABS = [["google", "Google searches"], ["x", "X (Twitter)"], ["youtube", "YouTube"], ["reddit", "Reddit"]];
 const now = { data: null, tab: "google" };
 
 async function loadTrending() {
@@ -49,6 +49,7 @@ function renderTrending() {
     const term = r.title;
     const meta = now.tab === "google" ? r.traffic ? `${r.traffic} searches` : ""
       : now.tab === "youtube" ? `${fmt.format(r.views)} views · ${r.channel}`
+      : now.tab === "x" ? r.tweets ? `${r.tweets} posts` : ""
       : `${fmt.format(r.score)} upvotes · ${r.comments} comments`;
     const news = now.tab === "google" && r.news?.[0] ? el("span", { class: "t-news" }, `${r.news[0].source ? r.news[0].source + ": " : ""}${r.news[0].title}`) : null;
     return el("li", {}, el("span", {},

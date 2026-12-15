@@ -69,19 +69,20 @@ class InstagramSource(_MetaSource):
         tasks = []
         if self._graph_ready():
             hashtags = request.hashtags or (hashtag_for(request.query),)
-            tasks += [self._hashtag_media(tag, request.limit) for tag in hashtags if tag]
+            edge = "recent_media" if request.newest else self.settings.ig_hashtag_edge
+            tasks += [self._hashtag_media(tag, request.limit, edge) for tag in hashtags if tag]
             tasks += [self._business_discovery(u, request) for u in self.settings.ig_discovery_usernames]
         if self._use_serp():
             tasks.append(self.serp_discovery(request))
         return await self.settle(tasks, "instagram")
 
-    async def _hashtag_media(self, hashtag: str, limit: int) -> list[Record]:
+    async def _hashtag_media(self, hashtag: str, limit: int, edge: str | None = None) -> list[Record]:
         user_id = self.settings.ig_business_account_id
         found = await self.graph("ig_hashtag_search", user_id=user_id, q=hashtag)
         if not found.get("data"):
             return []
         hashtag_id = found["data"][0]["id"]
-        media = await self.graph(f"{hashtag_id}/{self.settings.ig_hashtag_edge}", user_id=user_id,
+        media = await self.graph(f"{hashtag_id}/{edge or self.settings.ig_hashtag_edge}", user_id=user_id,
                                  fields=IG_MEDIA_FIELDS, limit=min(limit, 50))
         return [self._media_record(m, "hashtag_post", f"#{hashtag}") for m in media.get("data", [])]
 

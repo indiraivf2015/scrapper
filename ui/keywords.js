@@ -4,6 +4,7 @@
 import { $, describeError, download, dummyMode, el, pkey, slug, toCsv } from "./common.js";
 import { articleView, downloadArticles, requestBlog } from "./blogs.js";
 import { can } from "./auth.js";
+import { confirmDialog } from "./dialog.js";
 
 const CHANNELS = [
   { id: "blog", label: "Website blog", short: "Blog", perWeek: 3 },
@@ -85,6 +86,9 @@ export function initKeywords({ onScan }) {
   $("cal-blog-stop").addEventListener("click", () => { st.blogRun?.abort(); });
   $("cal-blog-md").addEventListener("click", () => downloadCalendarBlogs("md"));
   $("cal-blog-html").addEventListener("click", () => downloadCalendarBlogs("html"));
+  $("cal-brief-all").addEventListener("click", writeAllBriefs);
+  $("cal-brief-stop").addEventListener("click", () => { st.briefRun?.abort(); });
+  $("cal-brief-md").addEventListener("click", downloadAllBriefs);
   $("item-dialog").addEventListener("close", () => { st.scriptAbort?.abort(); });
   $("item-scan").addEventListener("click", () => {
     $("item-dialog").close();
@@ -472,6 +476,7 @@ function renderCalendar() {
   $("calendar").replaceChildren(grid);
   renderRegionSummary(plan);
   calendarBlogsBar();
+  calendarBriefsBar();
 }
 
 function renderRegionSummary(plan) {
@@ -507,6 +512,8 @@ function calendarCard(item) {
     el("div", { class: "cal-kw" }, item.keyword),
     cardBadges(item),
     item.blogArticle ? el("span", { class: "badge b-blog" }, "\u2713 Blog written") : item.blogBusy ? el("span", { class: "badge" }, "Writing blog\u2026") : "",
+    item.channel !== "blog" && item.brief ? el("span", { class: "badge b-blog" }, "\u2713 Script & creative")
+      : item.briefBusy ? el("span", { class: "badge" }, "Writing script\u2026") : "",
     el("div", { class: "cal-card-foot" },
       el("span", { class: `intent-tag ${item.intent}` }, item.intent),
       el("span", { class: "pop", title: `Popularity ${item.popularity} of 2 (autocomplete rank)` }, pop)));
@@ -664,7 +671,88 @@ function downloadCalendarBlogs(kind) {
   downloadArticles(articles, `blogs-${slug(st.data.plan.region || "india")}-${st.data.plan.month}`, kind);
 }
 
+// ---------------------------------------------------------------- scripts & creatives for every card
+
+/** Every card except blogs (they get full articles) has a script and creative copy to write. */
+function calendarBriefItems() {
+  return (st.data?.plan?.items || []).filter((i) => i.channel !== "blog");
+}
+
+function calendarBriefsBar() {
+  const items = calendarBriefItems();
+  $("cal-briefs").hidden = !items.length;
+  if (!items.length) return;
+  const done = items.filter((i) => i.brief).length;
+  const busy = items.filter((i) => i.briefBusy).length;
+  const failed = items.filter((i) => i.briefError && !i.brief).length;
+  $("cal-brief-progress").textContent = [`${done} of ${items.length} written`, busy ? `${busy} being written` : "",
+    failed ? `${failed} failed` : ""].filter(Boolean).join(" \u00b7 ");
+  const running = Boolean(st.briefRun);
+  $("cal-brief-all").hidden = running;
+  $("cal-brief-all").disabled = done === items.length || !can("CAMPAIGNS_PLANNER_RUN");
+  $("cal-brief-all").textContent = done === items.length ? "All scripts written" : done ? "Write the rest" : "Write all scripts & creatives";
+  $("cal-brief-stop").hidden = !running;
+  $("cal-brief-md").disabled = !done;
+}
+
+async function writeAllBriefs() {
+  if (st.briefRun) return;
+  const items = calendarBriefItems().filter((i) => !i.brief && !i.briefBusy);
+  if (items.length > 10 && !(await confirmDialog({ title: `Write ${items.length} scripts and creatives?`,
+    message: "Each card makes two paid Claude API requests (the brief, then the draft script), about 20\u201360 seconds per card, three cards at a time. You can stop at any point.",
+    confirmText: "Write them" }))) return;
+  const ctrl = new AbortController();
+  st.briefRun = ctrl;
+  const worker = async () => {
+    while (!ctrl.signal.aborted && items.length) {
+      const item = items.shift();
+      item.briefBusy = true;
+      item.briefError = "";
+      renderCalendar();
+      try {
+        item.brief = await requestBrief(item, ctrl.signal);
+      } catch (err) {
+        if (err.name !== "AbortError") item.briefError = err.message;
+      }
+      item.briefBusy = false;
+      renderCalendar();
+    }
+  };
+  calendarBriefsBar();
+  await Promise.all([worker(), worker(), worker()]);
+  st.briefRun = null;
+  calendarBriefsBar();
+}
+
+function downloadAllBriefs() {
+  const items = calendarBriefItems().filter((i) => i.brief).sort((a, b) => a.date.localeCompare(b.date));
+  const { plan } = st.data;
+  const text = [`# Scripts and creatives: ${st.data.research?.keyword || plan.seed || ""} · ${plan.month}`, "",
+    "Drafts for the team to edit. Every piece needs NMC compliance sign-off before posting.", "",
+    ...items.flatMap((it) => [briefMarkdown(it.brief.content, it).replace(/^# /, "## ").replace(/\n## /g, "\n### "), "", "---", ""])].join("\n");
+  download(`scripts-${slug(st.data.research?.keyword || "plan")}-${plan.month}.md`, "text/markdown", text);
+}
+
 // ---------------------------------------------------------------- deliverable brief
+
+/** Brief with draft script and creative copy for one card (shared by the card dialog and "Write all"). */
+async function requestBrief(item, signal) {
+  const { date, channel, channel_label, format, keyword, title, intent, funnel, hashtags, event } = item;
+  const res = await fetch("/api/brief", {
+    method: "POST", headers: { "Content-Type": "application/json" }, signal,
+    body: JSON.stringify({
+      item: { date, channel, channel_label: channel_label || "", format, keyword, title,
+              intent: intent || "", funnel: funnel || "", hashtags: hashtags || [], event: event || null },
+      month: st.data.plan.month, region: st.data.plan.region || null,
+      country: st.data.research?.country || $("kw-country").value,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(describeError(err.detail) || `Server error ${res.status}`);
+  }
+  return res.json();
+}
 
 async function generateBrief() {
   const item = st.openItem;
@@ -679,23 +767,11 @@ async function generateBrief() {
   $("item-dialog").classList.add("wide");
   out.replaceChildren(el("p", { class: "muted" },
     "Planning what this piece must achieve and contain: hooks, key messages, outline, visual direction and NMC checklist. Usually 20–60 seconds."));
-  const { date, channel, channel_label, format, keyword, title, intent, funnel, hashtags, event } = item;
   try {
-    const res = await fetch("/api/brief", {
-      method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
-      body: JSON.stringify({
-        item: { date, channel, channel_label: channel_label || "", format, keyword, title,
-                intent: intent || "", funnel: funnel || "", hashtags: hashtags || [], event: event || null },
-        month: st.data.plan.month, region: st.data.plan.region || null,
-        country: st.data.research?.country || $("kw-country").value,
-      }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(describeError(err.detail) || `Server error ${res.status}`);
-    }
-    const result = await res.json();
+    const result = await requestBrief(item, ctrl.signal);
     item.brief = result;
+    item.briefError = "";
+    calendarBriefsBar();
     if (st.openItem === item) {
       renderBrief(result);
       gen.textContent = "Regenerate brief";
@@ -786,8 +862,7 @@ function creativeSection(c, sec) {
     el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(cr.image_prompt, e.currentTarget) }, "Copy image prompt"));
 }
 
-function briefMarkdown(c) {
-  const it = st.openItem;
+function briefMarkdown(c, it = st.openItem) {
   const v = c.visual_direction;
   const list = (items) => items.map((x) => `- ${x}`);
   return [`# Brief: ${c.title}`, "",

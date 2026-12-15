@@ -50,6 +50,7 @@ function loadPrefs() {
     if (Array.isArray(prefs.selected)) state.selected = new Set(prefs.selected);
     if (prefs.limit) $("limit").value = prefs.limit;
     if (prefs.comments != null) $("comments").value = prefs.comments;
+    if (prefs.order) $("scan-order").value = prefs.order;
   } catch { /* storage unavailable: defaults are fine */ }
 }
 
@@ -57,6 +58,7 @@ function savePrefs() {
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify({
       selected: [...state.selected], limit: $("limit").value, comments: $("comments").value,
+      order: $("scan-order").value,
     }));
   } catch { /* ignore */ }
 }
@@ -153,6 +155,7 @@ async function runSearch(event) {
     hashtags: $("hashtags").value.split(",").map((h) => h.trim()).filter(Boolean),
     location: $("scan-location").value.trim() || null,
     time_range: $("scan-time").value || null,
+    order: $("scan-order").value || "relevance",
   };
 
   setBusy(true, platforms);
@@ -166,7 +169,7 @@ async function runSearch(event) {
       const err = await res.json().catch(() => ({}));
       throw new Error(describeError(err.detail) || `Server error ${res.status}`);
     }
-    showReport(await res.json());
+    showReport({ ...(await res.json()), order: body.order });
   } catch (err) {
     if (err.name !== "AbortError") showNotice(err.message, true);
   } finally {
@@ -201,11 +204,11 @@ function showReport(payload) {
     return;
   }
   state.payload = payload;
-  state.filter = { platform: "all", type: "all", text: "", sort: "engagement", sentiment: "all", when: "all" };
-  $("sentiment-filter").value = "all"; $("when-filter").value = "all"; $("sort").value = "engagement";
+  const sort = payload.order === "newest" ? "newest" : "engagement";  // a newest-first scan opens sorted by date
+  state.filter = { platform: "all", type: "all", text: "", sort, sentiment: "all", when: "all" };
+  $("sentiment-filter").value = "all"; $("when-filter").value = "all"; $("sort").value = sort;
   state.shown = PAGE_SIZE;
   $("text-filter").value = "";
-  $("sort").value = "engagement";
   $("empty").hidden = true;
   $("report").hidden = false;
 
@@ -654,6 +657,8 @@ function renderResults() {
 
   const items = filteredResults();
   $("result-count").textContent = `${items.length} of ${all.length} results`;
+  // Sorting a top-comments scan by date can't show comments that were never fetched: say how to get them.
+  $("newest-hint").hidden = !(state.filter.sort === "newest" || state.filter.when !== "all") || state.payload.order === "newest";
   $("result-list").replaceChildren(...items.slice(0, state.shown).map(resultCard));
   if (!items.length) $("result-list").replaceChildren(el("p", { class: "none" }, "Nothing matches these filters."));
   const more = $("show-more");

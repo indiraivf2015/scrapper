@@ -226,3 +226,39 @@ def test_keyword_research_for_india_leaves_out_other_countries(monkeypatch):
         return
     kws = [k["keyword"] for k in out["keywords"]]
     assert "ivf cost uk" not in kws and "ivf cost in kolkata" in kws
+
+
+def test_xlsx_has_scripts_sheet_for_cards_with_a_brief():
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from seo_connect.export import plan_to_xlsx
+
+    brief = {"content": {"title": "IVF myths", "hook_options": [{"english": "Heard this myth?"}],
+                         "script": [{"scene": "Open", "voiceover": "Let's talk", "on_screen_text": "Myth 1", "visual": ""}],
+                         "creative": {"headline": "Three IVF myths", "body_copy": "Facts first.", "cta_line": "Book a consultation",
+                                      "image_prompt": "calm clinic", "slides": [{"slide": "1", "headline": "Myth", "text": "Fact"}]},
+                         "compliance": {"verdict": "GREEN"}}}
+    plan = {"items": [{"date": "2026-12-02", "channel": "instagram", "channel_label": "Instagram", "format": "Reel",
+                       "title": "IVF myths", "funnel": "awareness", "brief": brief},
+                      {"date": "2026-12-01", "channel": "blog", "title": "No brief yet"}], "channels": {}}
+    wb = load_workbook(BytesIO(plan_to_xlsx(plan, [], [])))
+    ws = wb["Scripts & creatives"]
+    rows = list(ws.iter_rows(values_only=True))
+    assert len(rows) == 2  # header + the one card with a brief
+    row = dict(zip(rows[0], rows[1]))
+    assert row["Funnel"] == "TOFU" and row["Hook"] == "Heard this myth?"
+    assert "1. Open" in row["Script"] and "VO: Let's talk" in row["Script"]
+    assert row["Creative headline"] == "Three IVF myths" and row["NMC check"] == "GREEN"
+
+
+def test_xlsx_without_briefs_has_no_scripts_sheet():
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from seo_connect.export import plan_to_xlsx
+
+    wb = load_workbook(BytesIO(plan_to_xlsx({"items": [{"date": "2026-12-01", "title": "x"}], "channels": {}}, [], [])))
+    assert "Scripts & creatives" not in wb.sheetnames

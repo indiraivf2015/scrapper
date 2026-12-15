@@ -118,6 +118,7 @@ class SearchBody(BaseModel):
     # Any place in India: state, district, city, area, tehsil / taluka or village.
     location: str | None = Field(None, max_length=80, pattern=r"^[A-Za-z][A-Za-z0-9 .,&'-]*$")
     time_range: Literal["day", "week", "month", "year"] | None = None
+    order: Literal["relevance", "newest"] = "relevance"
 
     @field_validator("query")
     @classmethod
@@ -1233,7 +1234,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             if place.get("state"):
                 geo = ",".join(p for p in (place.get("city"), place["state"], "India") if p)
         request = SearchRequest(query=query, limit=body.limit, comments_per_item=body.comments,
-                                hashtags=tuple(body.hashtags), geo_location=geo, time_range=body.time_range)
+                                hashtags=tuple(body.hashtags), geo_location=geo, time_range=body.time_range,
+                                newest=body.order == "newest")
         async with searches:
             try:
                 result = await Aggregator(S(), transport=transport).run(request, body.platforms)
