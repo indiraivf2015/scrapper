@@ -2198,12 +2198,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         "content_class": {"type": "string", "enum": ["A", "B", "C"]},
         "placeholders": {"type": "array", "items": {"type": "string"}}}}
     # the connector's logo: the small mark inline (shows even when Claude can't reach this host), the large one by URL
-    small_logo = "data:image/png;base64," + base64.b64encode((UI_DIR / "brand" / "favicon.png").read_bytes()).decode()
+    small_logo = "data:image/png;base64," + base64.b64encode((UI_DIR / "brand" / "mcp-logo-64.png").read_bytes()).decode()
 
     def mcp_icons() -> list[dict]:
         icons = [{"src": small_logo, "mimeType": "image/png", "sizes": ["64x64"]}]
         if (base := MCP_BASE.get()).startswith("https://"):
-            icons.append({"src": f"{base}/static/brand/icon-512.png", "mimeType": "image/png", "sizes": ["512x512"]})
+            icons.append({"src": f"{base}/static/brand/mcp-logo-512.png", "mimeType": "image/png", "sizes": ["512x512"]})
         return icons
 
     mcp_server = McpServer("seo-connect", "1.0", MCP_INSTRUCTIONS, allowed=lambda user, tags: bool(tags & perms_of(user)),
