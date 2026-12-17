@@ -1,0 +1,17 @@
+[Unit]
+Description=SEO Connect (seo-connect.indiraivf.in; nginx proxies to 127.0.0.1:3103)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=helpdesk_admin
+WorkingDirectory=/home/helpdesk_admin/organization/seo-keyword
+ExecStart=/home/helpdesk_admin/organization/seo-keyword/.venv/bin/python server.py --host 127.0.0.1 --port 3103
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+Environment=ALLOWED_HOSTS=seo-connect.indiraivf.in
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

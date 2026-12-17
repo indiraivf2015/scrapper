@@ -44,7 +44,7 @@ def main() -> int:
     except AccountError as exc:
         print(exc, file=sys.stderr)
         return 1
-    print(f"Created {user['role']} account for {user['email']}. Sign in at http://127.0.0.1:8000")
+    print(f"Created account for {user['email']} with role(s): {', '.join(user['roles'])}. Sign in at http://127.0.0.1:8000")
     return 0
 
 
