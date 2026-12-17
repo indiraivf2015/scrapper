@@ -132,6 +132,9 @@ Claude Code), so a calendar written this way uses no `ANTHROPIC_API_KEY` tokens 
 
 1. Under **My account > Claude access**, create a token. It is shown once; only its hash is stored.
 2. Connect Claude with that token:
+   - claude.ai (website and apps): **Settings > Connectors > Add custom connector**. Server URL
+     `https://seo-connect.indiraivf.in/mcp` (note the `/mcp`), Name **SEO Connect** (Claude shows the name you
+     type here), Sign-in method **API key** (detected automatically), and paste the token.
    - Claude Code: `claude mcp add --transport http seo-connect https://<your address>/mcp --header "Authorization: Bearer <token>"`
    - Claude Desktop: the card shows a `claude_desktop_config.json` entry (it uses `npx mcp-remote`, so Node.js is needed).
 3. Ask Claude, for example: "List my saved blog plans in SEO Connect and summarise the BOFU topics.", or
@@ -158,8 +161,9 @@ Claude Code), so a calendar written this way uses no `ANTHROPIC_API_KEY` tokens 
 - Every campaign plan is now saved per project (Campaign planner > **Saved campaigns**), and so is every keyword
   calendar (`GET /api/calendars`, Excel at `/api/calendars/<id>/xlsx`).
 - `127.0.0.1` only works on the server itself. For teammates, use the HTTPS address nginx serves.
-- The claude.ai website's custom connectors expect OAuth sign-in, which this server doesn't offer; use Claude Code
-  or Claude Desktop.
+- The connector's logo is sent in the MCP handshake (`ui/brand/mcp-logo-64.png`, and `mcp-logo-512.png` by URL).
+  Claude reads it when the connector is added, so remove and re-add the connector after changing it. Claude may
+  still show its generic icon for custom connectors.
 
 ## CLI (social listening only)
 
