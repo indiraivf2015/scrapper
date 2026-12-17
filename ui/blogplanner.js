@@ -3,7 +3,7 @@
 // skill file that writes each blog in a human voice, in English and a local language, within the NMC rules.
 // Topic and research text is model / web output: inserted as text only.
 
-import { $, el } from "./common.js";
+import { $, el, runJob } from "./common.js";
 import { api, can, show } from "./auth.js";
 import { confirmDialog } from "./dialog.js";
 import { studioKeywords } from "./keywords.js";
@@ -17,6 +17,7 @@ const FUNNEL = {
 const bp = { plan: null, history: [], open: new Set() };
 
 export function initBlogPlanner() {
+  $("bp-cancel").addEventListener("click", () => bp.ctrl?.abort());
   const next = new Date();
   next.setMonth(next.getMonth() + 1);
   $("bp-month").value = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, "0")}`;
@@ -126,10 +127,12 @@ async function createPlan() {
   show($("bp-msg"), "");
   $("bp-run").disabled = true;
   $("bp-progress").hidden = false;
+  $("bp-elapsed").textContent = "";
+  bp.ctrl = new AbortController();
   const socialPick = $("bp-src-social").checked ? $("bp-src-social-pick").value : "";
   const social = socialPick === "browser" ? socialInsights() : null;
   try {
-    const plan = await api("/api/blog-plans", "POST", {
+    const plan = await runJob("/api/blog-plans", {
       month: $("bp-month").value, place: place || null, count: Number($("bp-count").value), mix: m,
       languages: ["en", $("bp-lang").value].filter(Boolean),
       seeds: $("bp-seeds").value.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 5),
@@ -144,13 +147,15 @@ async function createPlan() {
         trending_topics: social.trending_topics.slice(0, 20) } : null,
       social_run_ids: socialPick && socialPick !== "browser" ? [socialPick] : [],
       use_trends: $("bp-src-trends").checked,
-    });
+    }, { signal: bp.ctrl.signal, onTick: (s) => { $("bp-elapsed").textContent = `(${Math.round(s / 60 * 10) / 10} min so far)`; } });
     openPlan(plan);
     await showBlogPlanner();
     show($("bp-msg"), `Planned ${plan.items.length} new topics. None repeats an earlier plan. Download the Claude skill to write them.`);
   } catch (error) {
-    show($("bp-msg"), error.message, true);
+    if (error.name === "AbortError") show($("bp-msg"), "Blog plan cancelled. Nothing was saved and no more API calls were made.");
+    else show($("bp-msg"), error.message, true);
   } finally {
+    bp.ctrl = null;
     $("bp-run").disabled = !can("CAMPAIGNS_BLOGS_RUN");
     $("bp-progress").hidden = true;
   }

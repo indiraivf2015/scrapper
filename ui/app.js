@@ -1,7 +1,7 @@
 // SEO Connect UI. Every value from the payload is scraped, untrusted text:
 // it is only ever inserted with textContent (via el()), never as HTML.
 
-import { $, LABELS, describeError, dot, download, el, label, link, slug, toCsv } from "./common.js";
+import { $, LABELS, describeError, dot, download, el, label, link, runJob, slug, toCsv } from "./common.js";
 import { initExplore, routeExplore } from "./explore.js";
 import { demoPlan, initKeywords, startPlan } from "./keywords.js";
 import { demoCampaign, initCampaign, loadSaved as loadSavedCampaigns, refreshSources, saveSocialInsights } from "./campaign.js";
@@ -161,15 +161,8 @@ async function runSearch(event) {
   setBusy(true, platforms);
   state.controller = new AbortController();
   try {
-    const res = await fetch("/api/search", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body), signal: state.controller.signal,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(describeError(err.detail) || `Server error ${res.status}`);
-    }
-    showReport({ ...(await res.json()), order: body.order });
+    const result = await runJob("/api/search", body, { signal: state.controller.signal });
+    showReport({ ...result, order: body.order });
   } catch (err) {
     if (err.name !== "AbortError") showNotice(err.message, true);
   } finally {

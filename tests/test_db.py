@@ -90,6 +90,12 @@ def test_searches_replies_answers_youtube_on_tables():
     assert searches.delete(ids[2]) and searches.get(ids[2]) is None
     reopened = SearchStore(table=searches.table, keep=2)
     assert [s["keyword"] for s in reopened.list()] == ["k1"]
+    # the cap is per project: another project's searches don't push these out
+    searches.save({"keyword": "abha", "project_id": "abha-surgy"})
+    searches.save({"keyword": "abha2", "project_id": "abha-surgy"})
+    searches.save({"keyword": "abha3", "project_id": "abha-surgy"})
+    assert [s["keyword"] for s in searches.list() if s.get("project_id") is None] == ["k1"]
+    assert [s["keyword"] for s in searches.list() if s.get("project_id") == "abha-surgy"] == ["abha3", "abha2"]
 
     rt = FakeTable()
     q = ReplyQueue(Settings(brand_name="Indira IVF"), table=rt)
@@ -169,3 +175,16 @@ def test_real_database_in_a_throwaway_schema():
     finally:
         db.run(f'drop schema if exists "{schema}" cascade')
         db.close()
+
+
+def test_manual_answers_stay_in_their_project(tmp_path):
+    from seo_connect.manual_answers import ManualAnswers, in_scope, scoped
+    assert scoped("", "k") == "k" and scoped("abha-surgy", "k") == "abha-surgy::k"
+    assert in_scope("", "k") == "k" and in_scope("", "abha-surgy::k") is None
+    assert in_scope("abha-surgy", "abha-surgy::k") == "k" and in_scope("abha-surgy", "k") is None
+    store = ManualAnswers(tmp_path / "answers.json")
+    store.set("https://x.com/q", "Is IVF painful?", ["Mild discomfort."])  # default project
+    store.set("https://x.com/q", "Is IVF painful?", ["Abha's answer."], scope="abha-surgy")
+    assert [a["text"] for v in store.all().values() for a in v["answers"]] == ["Mild discomfort."]
+    assert [a["text"] for v in store.all("abha-surgy").values() for a in v["answers"]] == ["Abha's answer."]
+    assert store.all("matecare") == {}

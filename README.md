@@ -22,6 +22,14 @@ copy .env.example .env            # then fill in the keys you have
 python server.py --open           # http://127.0.0.1:8000: the first visit asks you to create the admin account
 ```
 
+To serve the team on the network (`--host 0.0.0.0`), set `ALLOWED_HOSTS` to the names people type in the
+browser (for example `ALLOWED_HOSTS=seo.indiraivf.in,10.0.0.12`). The server refuses to start on 0.0.0.0
+without it. `--dummy-data` only works on 127.0.0.1 without a database.
+
+Long runs (site audit, social listening, campaign plan, blog plan) run as background jobs: the page shows the
+elapsed time and a **Cancel** button, and nothing is saved when you cancel. Each person can run up to four jobs
+at once; finished results are kept for an hour.
+
 ## Database
 
 SEO Connect stores its data in PostgreSQL when `DB_HOST` is set in `.env`, and in JSON files under `data/` when it
@@ -42,6 +50,25 @@ DB_SSL=true
   `meta` (summary for list pages), `created_at`, `updated_at`; user emails are unique.
 - Move existing files into the database once with `python scripts/migrate_to_db.py` (safe to re-run; files are kept).
 - If the tunnel is down the server stops at startup with a clear message instead of silently using files.
+
+### Upgrading production (migrations)
+
+Schema changes live in `migrations/NNNN_*.sql` and are applied by `scripts/migrate.py`, which records each one in
+a `schema_migrations` table. Run it after pulling a new release and before restarting the server:
+
+```bash
+git pull
+pip install -r requirements.txt
+python scripts/migrate.py --status     # applied / pending, changes nothing
+python scripts/migrate.py --dry-run    # shows the SQL, changes nothing
+python scripts/migrate.py              # applies pending migrations (each file in one transaction)
+# then restart the server
+```
+
+It never drops or deletes anything and is safe to re-run. It also adds any new pages and actions to the
+permission tables (existing roles and grants are kept), and copies calendars saved as files under
+`data/calendars/` into the `calendars` table without overwriting rows already there. Back up the database first
+(`pg_dump`) as usual. To change the schema later, add a new numbered file; never edit one that has been applied.
 - `SEO_CONNECT_TEST_DB=1 python -m pytest tests/test_db.py` tests against the real database in a throwaway schema.
 
 ## Accounts
@@ -94,18 +121,22 @@ Corporate networks that inspect HTTPS work out of the box: the app trusts the Wi
 | Page | What you get |
 |------|--------------|
 | **Campaign planner** | Territory picker from the government's Local Government Directory (36 states/UTs, 790 districts, 7,099 tehsils/talukas/mandals; villages typed in). Channels: Instagram, YouTube, Facebook, blog, Google Business Profile, Google Ads. Step 1, regional research: Claude searches the web for that territory and month (festivals with real local impact and their dates, language and code-mixing, season, cultural and health context, sensitivities, sources). Step 2, the calendar: each slot has a date, format, why now, regional hook, NMC class and a **deliverable brief** (objective, key messages, questions to answer, outline, must-include, avoid, visual direction, allowed CTA, evidence, KPIs). Google Ads gets weekly ad groups with keywords, negatives, geo targets and RSA assets, length- and claim-checked. Exports: CSV and Markdown. Regional research is cached 14 days. |
-| **Keyword calendar** | The quick, rule-based monthly calendar from keyword research, with state festivals, local-keyword priority and NMC reframing. "Generate brief" on any card gives the same kind of deliverable brief. |
+| **Keyword calendar** | The monthly calendar from keyword research, with state festivals, local-keyword priority, NMC reframing and a TOFU / MOFU / BOFU mix you set (40 / 35 / 25 by default). Every calendar is saved per project under **Saved calendars**: open it again, drag posts to another day, set each post's status (Not started → Published) and owner, and the team sees the same calendar. "Generate brief" uses the API; **Fill with Claude (free)** gives you a prompt to paste into Claude, which writes every post through MCP on your own Claude plan. The Excel export matches the content-calendar workbook (Calendar, Month View, Summary, Search Insights). |
 | **Reply queue** | Answer open questions as the official account (ORM). In Social listening > Open queries, open a question's answers (fetched, or pasted by hand when the site blocks reading) and click **Add to reply queue**. Each reply is drafted by Claude or written by hand, then approved by a named reviewer. Approval is refused unless the reply names `BRAND_NAME`, has no NMC claim patterns and no `[PLACEHOLDER]`s, and editing withdraws it. Approved replies are posted through the official API (Reddit thread/comment, YouTube video/comment, your own Facebook Page post or Instagram media) after a confirmation. Quora and Google have no posting API, so you copy those replies, post them by hand and click **Mark as posted**. Limits: one reply per question, at most `REPLY_DAILY_LIMIT` auto-posts per platform per day, no automatic retries (a timeout may mean the reply is live). Every step is logged in `data/replies.json`. Setup: see the "Reply queue" block in `.env.example`, and run `python scripts/youtube_oauth.py` once for YouTube. |
 
 ## Claude access (MCP)
 
-Claude can read what the team saved through a read-only MCP server at `/mcp` on the same address as the app.
+Claude reads what the team saved, and builds and writes full content calendars, through the MCP server at `/mcp`
+on the same address as the app. The writing happens in your own Claude session (claude.ai, Claude Desktop or
+Claude Code), so a calendar written this way uses no `ANTHROPIC_API_KEY` tokens on the server.
 
 1. Under **My account > Claude access**, create a token. It is shown once; only its hash is stored.
 2. Connect Claude with that token:
    - Claude Code: `claude mcp add --transport http seo-connect https://<your address>/mcp --header "Authorization: Bearer <token>"`
    - Claude Desktop: the card shows a `claude_desktop_config.json` entry (it uses `npx mcp-remote`, so Node.js is needed).
-3. Ask Claude, for example: "List my saved blog plans in SEO Connect and summarise the BOFU topics."
+3. Ask Claude, for example: "List my saved blog plans in SEO Connect and summarise the BOFU topics.", or
+   "In SEO Connect, make the January 2027 content calendar for Abha Surgy on 'ivf' in Kolkata, write every
+   post, and give me the Excel link."
 
 | Tool | Returns |
 |------|---------|
@@ -116,10 +147,16 @@ Claude can read what the team saved through a read-only MCP server at `/mcp` on 
 | `list_social_listening`, `get_social_listening` | Saved social listening runs (questions, pain points, topics, sentiment) |
 | `get_google_trends` | Live Google Trends for up to 5 keywords (needs the Trends *run* permission) |
 | `get_trending_now` | What is trending now: Google searches, YouTube, Reddit |
+| `run_keyword_research` *(writes)* | New Google or YouTube keyword research, saved; top keywords per TOFU / MOFU / BOFU |
+| `create_calendar` *(writes)* | Research + a saved monthly calendar with a TOFU / MOFU / BOFU mix (default 40 / 35 / 25), and the writing guide (brand, clinic facts, NMC rules, per-format and per-funnel instructions) |
+| `list_calendars`, `get_calendar` | Saved calendars, posts and how many are written |
+| `save_calendar_posts` *(writes)* | Claude's hook, script / outline / slides, caption, hashtags, CTA per post, up to 20 a call; posts with NMC claim patterns are refused with the reason |
+| `get_calendar_export_link` | Excel download: Read Me, Calendar, Month View, Summary, Search Insights |
 
-- A token acts as the account that made it: same projects and permissions, read-only. It stops working when it is
+- A token acts as the account that made it: same projects and permissions (a Viewer can read but not write). It stops working when it is
   revoked or the account is disabled or deleted.
-- Every campaign plan is now saved per project (Campaign planner > **Saved campaigns**).
+- Every campaign plan is now saved per project (Campaign planner > **Saved campaigns**), and so is every keyword
+  calendar (`GET /api/calendars`, Excel at `/api/calendars/<id>/xlsx`).
 - `127.0.0.1` only works on the server itself. For teammates, use the HTTPS address nginx serves.
 - The claude.ai website's custom connectors expect OAuth sign-in, which this server doesn't offer; use Claude Code
   or Claude Desktop.

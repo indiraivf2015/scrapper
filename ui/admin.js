@@ -349,7 +349,7 @@ function openProject(p = null, keepOpen = false) {
     ? el("label", { class: "check" }, el("input", { type: "checkbox", name: "clear_token" }), el("span", {}, "Remove the saved token")) : null;
   const yt = p ? el("div", { class: "rq-yt" }, el("span", { class: "rq-yt-name" }, "YouTube"),
     el("span", { class: "rq-yt-state" }, p.youtube?.connected ? `Connected${p.youtube.email ? ` as ${p.youtube.email}` : ""}` : "Not connected"),
-    el("span", { class: "rq-yt-actions" }, el("a", { class: "btn btn-ghost btn-sm", href: `/api/youtube/connect?project=${encodeURIComponent(p.id)}` },
+    el("span", { class: "rq-yt-actions" }, el("a", { class: "btn btn-ghost btn-sm", href: `/api/youtube/connect?project=${encodeURIComponent(p.id)}&back=projects` },
       p.youtube?.connected ? "Switch account" : "Connect YouTube"))) : el("p", { class: "muted small" }, "Connect YouTube after creating the project.");
   const msg = el("p", { class: "form-error", hidden: true });
   $("project-form").replaceChildren(...[

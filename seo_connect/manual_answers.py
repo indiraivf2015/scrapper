@@ -36,6 +36,20 @@ def url_key(url: str | None) -> str:
     return f"{host}{parts.path.rstrip('/')}".lower()
 
 
+def scoped(scope: str, key: str) -> str:
+    """Storage key of an answer in one project: the default project keeps the bare key (data saved before
+    projects existed), every other project prefixes its id, so brands never see each other's answers."""
+    return f"{scope}::{key}" if scope else key
+
+
+def in_scope(scope: str, stored_key: str) -> str | None:
+    """The bare key if stored_key belongs to this scope, else None."""
+    if scope:
+        prefix = f"{scope}::"
+        return stored_key[len(prefix):] if stored_key.startswith(prefix) else None
+    return None if "::" in stored_key else stored_key
+
+
 def answer_key(source_url: str | None, question: str) -> str:
     # Google "People also ask" items can share one search URL, so the question text is part of the key.
     text = re.sub(r"\W+", " ", (question or "").casefold()).strip()[:160]
@@ -57,17 +71,19 @@ class ManualAnswers:
             except (FileNotFoundError, ValueError):
                 self._data = {}
 
-    def all(self) -> dict[str, dict[str, Any]]:
+    def all(self, scope: str = "") -> dict[str, dict[str, Any]]:
+        """This project's pasted answers, under their bare keys."""
         with self._lock:
-            return dict(self._data)
+            return {bare: v for k, v in self._data.items() if (bare := in_scope(scope, k)) is not None}
 
     def get(self, key: str) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._data.get(key, {}).get("answers", []))
 
-    def set(self, source_url: str, question: str, answers: list[str]) -> dict[str, Any]:
+    def set(self, source_url: str, question: str, answers: list[str], scope: str = "") -> dict[str, Any]:
         """Replace the pasted answers for one question. An empty list removes the question."""
-        key = answer_key(source_url, question)
+        bare = answer_key(source_url, question)
+        key = scoped(scope, bare)
         cleaned = [a.strip()[:MAX_ANSWER_CHARS] for a in answers if a and a.strip()][:MAX_ANSWERS_PER_QUESTION]
         with self._lock:
             previous = {a["text"]: a for a in self._data.get(key, {}).get("answers", [])}
@@ -84,7 +100,7 @@ class ManualAnswers:
             else:
                 self._data.pop(key, None)
             self._write()
-            return {"key": key, "answers": list(self._data.get(key, {}).get("answers", []))}
+            return {"key": bare, "answers": list(self._data.get(key, {}).get("answers", []))}
 
     def _write(self) -> None:
         if self.table is not None:

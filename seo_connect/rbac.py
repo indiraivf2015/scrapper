@@ -13,8 +13,11 @@ Every API route needs one tag (ROUTES); a test checks that no /api route is left
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import threading
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
@@ -85,8 +88,10 @@ def _iso(v: Any) -> Any:
 class RbacStore:
     """The six RBAC tables. `db` = seo_connect.db.Database (PostgreSQL); None = the same tables in memory."""
 
-    def __init__(self, db: Any = None) -> None:
+    def __init__(self, db: Any = None, path: Path | None = None) -> None:
+        """path: without PostgreSQL, the tables are saved to this JSON file so roles survive a restart."""
         self.db = db
+        self.path = path if db is None else None
         self._lock = threading.RLock()
         # in-memory copies (the whole RBAC model is small: kept in memory, written through to SQL)
         self.actions: dict[int, dict] = {}
@@ -99,7 +104,37 @@ class RbacStore:
         if db is not None:
             self._create_tables()
             self._load()
+        elif self.path:
+            self._load_file()
         self._seed()
+        self._snapshot()
+
+    # ------------------------------------------------ JSON file (no PostgreSQL)
+    _TABLES = ("actions", "pages", "page_actions", "roles")
+
+    def _load_file(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return
+        for name in self._TABLES:
+            setattr(self, name, {int(k): v for k, v in (data.get(name) or {}).items()})
+        self.role_permissions = {int(k): set(v) for k, v in (data.get("role_permissions") or {}).items()}
+        self.user_roles = {k: [int(r) for r in v] for k, v in (data.get("user_roles") or {}).items()}
+        self._ids.update({k: int(v) for k, v in (data.get("ids") or {}).items() if k in self._ids})
+
+    def _snapshot(self) -> None:
+        """Write the in-memory tables to the JSON file (atomic). No-op with PostgreSQL or without a path."""
+        if not self.path:
+            return
+        with self._lock:
+            data = {**{name: getattr(self, name) for name in self._TABLES},
+                    "role_permissions": {k: sorted(v) for k, v in self.role_permissions.items()},
+                    "user_roles": self.user_roles, "ids": self._ids}
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+            os.replace(tmp, self.path)
 
     # ------------------------------------------------ SQL
     def _create_tables(self) -> None:
@@ -400,11 +435,17 @@ ROUTES: list[tuple[str, str, str]] = [
     ("POST", r"/api/plan", "CAMPAIGNS_CALENDAR_RUN"),
     ("POST", r"/api/plan/xlsx", "CAMPAIGNS_CALENDAR_VIEW"),
     ("POST", r"/api/brief", "CAMPAIGNS_CALENDAR_RUN"),
+    ("GET", r"/api/calendars", "CAMPAIGNS_CALENDAR_VIEW"),
+    ("GET", r"/api/calendars/[^/]+", "CAMPAIGNS_CALENDAR_VIEW"),
+    ("GET", r"/api/calendars/[^/]+/xlsx", "CAMPAIGNS_CALENDAR_VIEW"),
+    ("DELETE", r"/api/calendars/[^/]+", "CAMPAIGNS_CALENDAR_RUN"),
+    ("PATCH", r"/api/calendars/[^/]+/items/[^/]+", "CAMPAIGNS_CALENDAR_RUN"),
     ("POST", r"/api/trends", "RESEARCH_TRENDS_RUN"),
     ("GET", r"/api/trending", "RESEARCH_TRENDS_VIEW"),
     ("POST", r"/api/regional", "CAMPAIGNS_PLANNER_RUN"),
     ("POST", r"/api/campaign", "CAMPAIGNS_PLANNER_RUN"),
     ("POST", r"/api/campaign/blog", "CAMPAIGNS_PLANNER_RUN"),
+    ("PUT", r"/api/campaigns/[^/]+/items/[^/]+/article", "CAMPAIGNS_PLANNER_RUN"),
     ("GET", r"/api/campaigns", "CAMPAIGNS_PLANNER_VIEW"),
     ("GET", r"/api/campaigns/[^/]+", "CAMPAIGNS_PLANNER_VIEW"),
     ("DELETE", r"/api/campaigns/[^/]+", "CAMPAIGNS_PLANNER_RUN"),
@@ -470,9 +511,25 @@ def required(method: str, path: str) -> set[str] | None:
     """Tags of which the user needs at least one; empty set = any signed-in user; None = no rule (refused)."""
     if (method, path) in SELF_SERVICE:
         return set()
+    if method in ("GET", "DELETE") and re.fullmatch(r"/api/jobs/[^/]+", path):
+        return set()  # a background job: only the account that started it (through a permitted route) can see it
     if (method, path) in ANY_OF:
         return ANY_OF[(method, path)]
     for m, pattern, tag in _COMPILED:
         if m == method and pattern.match(path):
             return {tag}
     return None
+
+
+def _saving(method):
+    """Mutating RbacStore methods write the JSON file afterwards (file mode only)."""
+    def wrapper(self, *args, **kwargs):
+        result = method(self, *args, **kwargs)
+        self._snapshot()
+        return result
+    wrapper.__name__, wrapper.__doc__ = method.__name__, method.__doc__
+    return wrapper
+
+
+for _name in ("set_user_roles", "forget_user", "create_role", "update_role", "set_role_permissions", "delete_role"):
+    setattr(RbacStore, _name, _saving(getattr(RbacStore, _name)))

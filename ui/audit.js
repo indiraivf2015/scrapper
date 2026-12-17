@@ -1,7 +1,7 @@
 // Optimization > Site audit and Schema & llms.txt.
 // Audit results contain text from the audited website: inserted with textContent only (el()).
 
-import { $, describeError, download, el, link, pkey } from "./common.js";
+import { $, describeError, download, el, link, pkey, runJob } from "./common.js";
 import { confirmDialog } from "./dialog.js";
 import { can, projectHints } from "./auth.js";
 
@@ -46,14 +46,18 @@ async function runAudit(event) {
   notice("");
   $("audit-run").disabled = true;
   $("audit-progress").hidden = false;
+  $("audit-elapsed").textContent = "";
+  st.ctrl = new AbortController();
   try {
-    const audit = await api("/api/audit", "POST", { url, max_pages: Number($("audit-pages").value) });
+    const audit = await runJob("/api/audit", { url, max_pages: Number($("audit-pages").value) }, {
+      signal: st.ctrl.signal, onTick: (s) => { $("audit-elapsed").textContent = `(${s}s so far)`; } });
     try { localStorage.setItem(pkey("seo-connect:audit-url"), url); } catch { /* storage blocked */ }
     showResult(audit);
     loadHistory();
   } catch (error) {
-    notice(error.message);
+    notice(error.name === "AbortError" ? "Audit cancelled. Nothing was saved." : error.message, error.name !== "AbortError");
   } finally {
+    st.ctrl = null;
     $("audit-run").disabled = false;
     $("audit-progress").hidden = true;
   }
@@ -241,6 +245,7 @@ function fixes(a) {
 
 export function initAudit() {
   $("audit-form").addEventListener("submit", runAudit);
+  $("audit-cancel").addEventListener("click", () => st.ctrl?.abort());
   for (const t of document.querySelectorAll("#audit-tabs .tab")) {
     t.addEventListener("click", () => { st.tab = t.dataset.tab; renderTab(); });
   }

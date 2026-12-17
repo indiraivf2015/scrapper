@@ -28,6 +28,35 @@ CHANNELS: dict[str, dict[str, Any]] = {
     "gbp": {"label": "Google Business Profile", "formats": ["Update post"]},
 }
 DEFAULT_CADENCE = {"blog": 3, "instagram": 4, "youtube": 2, "facebook": 2, "gbp": 1}
+# TOFU educates, MOFU helps people compare and understand options, BOFU is factual institution information for
+# people ready to book. Percent of each channel's posts; a stage short of keywords is topped up from the others.
+FUNNEL_STAGES = ("TOFU", "MOFU", "BOFU")
+DEFAULT_FUNNEL_MIX = {"TOFU": 40, "MOFU": 35, "BOFU": 25}
+_STAGE_OF = {"awareness": "TOFU", "consideration": "MOFU", "decision": "BOFU"}
+
+
+def stage_of(funnel: Any) -> str:
+    """TOFU / MOFU / BOFU from a keyword's funnel (awareness / consideration / decision) or a stage code."""
+    f = str(funnel or "").strip()
+    return f.upper() if f.upper() in FUNNEL_STAGES else _STAGE_OF.get(f.lower(), "TOFU")
+
+
+def normalise_mix(mix: dict[str, Any] | None) -> dict[str, float]:
+    """Shares that add up to 1. Empty or all-zero = the default mix."""
+    raw = {k: max(float((mix or {}).get(k) or 0), 0.0) for k in FUNNEL_STAGES}
+    if not sum(raw.values()):
+        raw = {k: float(v) for k, v in DEFAULT_FUNNEL_MIX.items()}
+    total = sum(raw.values())
+    return {k: v / total for k, v in raw.items()}
+
+
+def stage_quotas(count: int, mix: dict[str, float]) -> dict[str, int]:
+    """Whole posts per stage for `count` slots (largest remainder, so they always add up to count)."""
+    exact = {k: count * mix[k] for k in FUNNEL_STAGES}
+    out = {k: int(v) for k, v in exact.items()}
+    for k in sorted(FUNNEL_STAGES, key=lambda k: exact[k] - out[k], reverse=True)[: count - sum(out.values())]:
+        out[k] += 1
+    return out
 # Most specific channels pick first so the flexible blog doesn't take every strong keyword.
 _PICK_ORDER = ("gbp", "youtube", "instagram", "facebook", "blog")
 
@@ -247,7 +276,7 @@ def _event_items(month: str, state: str | None, region: str | None, cadence: dic
             items.append({
                 "date": ev["date"], "channel": channel, "channel_label": CHANNELS[channel]["label"],
                 "format": fmt, "keyword": ev["name"], "title": title, "topic": "festivals & observances",
-                "intent": "informational", "funnel": "awareness", "popularity": 0, "source": "calendar",
+                "intent": "informational", "funnel": "awareness", "funnel_stage": "TOFU", "popularity": 0, "source": "calendar",
                 "kind": "event", "event": {**ev, "rule": rule},
                 "hashtags": [h for h in ["#" + "".join(_WORD.findall(ev["name"].lower())),
                                          "#" + "".join(_WORD.findall(region.lower())) if region else None,
@@ -264,7 +293,8 @@ def _local_words(region: str | None, place: dict[str, str | None]) -> set[str]:
 
 
 def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[str, Any] | None,
-                   cadence: dict[str, int], region: str | None = None, country: str = "in") -> dict[str, Any]:
+                   cadence: dict[str, int], region: str | None = None, country: str = "in",
+                   funnel_mix: dict[str, Any] | None = None) -> dict[str, Any]:
     place = resolve_place(region)
     local = _local_words(region, place)
     topics = _topic_map(google.get("clusters", []))
@@ -288,6 +318,7 @@ def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[
             best[topic] = idea
     ideas = list(best.values())
 
+    mix = normalise_mix(funnel_mix)
     used: set[str] = set()
     items: list[dict[str, Any]] = []
     for channel in _PICK_ORDER:
@@ -295,7 +326,7 @@ def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[
         if per_week <= 0:
             continue
         slots = month_slots(month, per_week, _DAY_OFFSET.get(channel, 0))
-        picks = _pick(channel, ideas, len(slots), used)
+        picks = _pick_mix(channel, ideas, len(slots), used, mix)
         formats = CHANNELS[channel]["formats"]
         for i, (day, idea) in enumerate(zip(slots, picks)):
             fmt = formats[i % len(formats)]
@@ -306,6 +337,7 @@ def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[
                 "format": fmt, "keyword": idea["keyword"],
                 "title": angle or suggest_title(channel, fmt, idea["keyword"]),
                 "topic": idea["topic"], "intent": idea["intent"], "funnel": idea["funnel"],
+                "funnel_stage": stage_of(idea["funnel"]),
                 "popularity": idea["popularity"], "source": idea["source"], "kind": "keyword",
                 "local": idea["local"],
                 "nmc": {"flags": flags, "status": "reframed" if flags else "ok"},
@@ -324,11 +356,33 @@ def build_calendar(month: str, seed: str, google: dict[str, Any], youtube: dict[
             "local_items": sum(1 for it in items if it.get("local")),
             "nmc_reframed": sum(1 for it in items if it.get("nmc", {}).get("flags")),
             "channels": {k: v["label"] for k, v in CHANNELS.items()},
+            "funnel_mix": {k: round(v * 100) for k, v in mix.items()},
+            "funnel_split": {k: sum(1 for it in items if it.get("funnel_stage") == k) for k in FUNNEL_STAGES},
             "summary": dict(summary), "total_items": len(items), "items": items}
 
 
 _LOCAL_BOOST = 2.5  # a regional plan should lead with searches people make in that region
 _CLAIM_PENALTY = 0.4  # keywords that invite NMC-prohibited claims make weaker content; use them sparingly
+
+
+def _pick_mix(channel: str, ideas: list[dict[str, Any]], count: int, used: set[str],
+              mix: dict[str, float]) -> list[dict[str, Any]]:
+    """_pick per funnel stage to meet the mix, topped up from any stage when one runs short, then spread so
+    the stages alternate through the month instead of coming in blocks."""
+    picks: list[dict[str, Any]] = []
+    for stage, want in stage_quotas(count, mix).items():
+        if want:
+            picks += _pick(channel, [i for i in ideas if stage_of(i.get("funnel")) == stage], want, used)
+    if len(picks) < count:
+        taken = {p["keyword"] for p in picks}
+        picks += _pick(channel, [i for i in ideas if i["keyword"] not in taken], count - len(picks), used)
+    by_stage: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in picks:
+        by_stage[stage_of(p.get("funnel"))].append(p)
+    # position of the k-th of n posts of a stage = (k + 0.5) / n: every stage spreads evenly over the slots
+    spread = [((k + 0.5) / len(group), FUNNEL_STAGES.index(stage), p)
+              for stage, group in by_stage.items() for k, p in enumerate(group)]
+    return [p for *_, p in sorted(spread, key=lambda t: (t[0], t[1]))]
 
 
 def _pick(channel: str, ideas: list[dict[str, Any]], count: int, used: set[str]) -> list[dict[str, Any]]:

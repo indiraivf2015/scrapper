@@ -12,6 +12,8 @@ export function el(tag, props = {}, ...children) {
   for (const [key, value] of Object.entries(props)) {
     if (value == null || value === false) continue;
     if (key === "class") node.className = value;
+    // style="" attributes are blocked by the Content-Security-Policy; the CSSOM (node.style) is not.
+    else if (key === "style") node.style.cssText = String(value);
     else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
     else node.setAttribute(key, value === true ? "" : String(value));
   }
@@ -69,6 +71,45 @@ export function describeError(detail) {
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) return detail.map((d) => d.msg?.replace(/^Value error, /, "")).filter(Boolean).join("; ");
   return null;
+}
+
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DOMException("Cancelled", "AbortError"));
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(t); reject(new DOMException("Cancelled", "AbortError")); },
+      { once: true });
+  });
+}
+
+/**
+ * A long action (audit, blog plan, campaign, social scan) as a server background job: start it, poll until it
+ * is done, and return its result like a normal POST would. Aborting `signal` cancels the job on the server, so
+ * no further API calls are made and nothing is saved. onTick(seconds) reports progress.
+ */
+export async function runJob(url, body, { signal, onTick } = {}) {
+  const res = await fetch(`${url}${url.includes("?") ? "&" : "?"}job=1`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(describeError(data.detail) || `Server error ${res.status}`);
+  if (res.status !== 202 || !data.id) return data; // the server answered directly
+  const jobUrl = `/api/jobs/${data.id}`;
+  const cancel = () => { fetch(jobUrl, { method: "DELETE" }).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    for (let n = 0; ; n++) {
+      await wait(n < 5 ? 1000 : 2500, signal);
+      const r = await fetch(jobUrl, { signal });
+      const job = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(describeError(job.detail) || `Server error ${r.status}`);
+      onTick?.(job.seconds);
+      if (job.status === "done") return job.result;
+      if (job.status === "failed") throw new Error(job.error || "This failed on the server. Try again later.");
+      if (job.status === "cancelled") throw new DOMException("Cancelled", "AbortError");
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+  }
 }
 
 // Browser storage that belongs to a project (last searches, campaign territory, schema form…) gets the project

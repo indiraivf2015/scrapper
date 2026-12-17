@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,7 +38,9 @@ from seo_connect import ALL_PLATFORMS, Aggregator, SearchRequest, Settings, use_
 from seo_connect.http import FetchError
 from seo_connect.export import keywords_to_answersocrates_xlsx, plan_to_xlsx
 from seo_connect.keywords import KeywordEngine, KeywordRequest
-from seo_connect.planner import CHANNELS, DEFAULT_CADENCE, build_calendar
+from seo_connect.planner import CHANNELS, DEFAULT_CADENCE, FUNNEL_STAGES, build_calendar
+from seo_connect.calendars import CalendarStore, apply_posts, brief_guide, new_calendar, post_view, progress
+from seo_connect.calendars import MAX_POSTS_PER_SAVE, update_item
 from seo_connect.aiquestions import ai_assistant_questions
 from seo_connect.campaign import CAMPAIGN_CHANNELS, build_campaign, campaign_trends, compact_social, compact_trends
 from seo_connect.geo import TerritoryError, territory_from
@@ -47,7 +50,7 @@ from seo_connect.trending import dummy_trending, trending_now
 from seo_connect.trends import TrendsError, dummy_trends, google_trends
 from seo_connect.siteaudit import AuditError, audit_site
 from seo_connect import db as database, regional_research, trends as trends_module
-from seo_connect.scriptgen import ScriptGenError, generate_content
+from seo_connect.scriptgen import SYSTEM_PROMPT, ScriptGenError, for_institution, generate_content
 from seo_connect import blogwriter
 from seo_connect.blogplans import DEFAULT_MIX, FUNNELS, BlogPlanStore, new_plan, on_topic, pick_topics, plan_topics
 from seo_connect.blogskill import LANG_NAMES, build_skill, collect_serp, excel_template, skill_name
@@ -57,8 +60,9 @@ from seo_connect.socialruns import SocialRunStore, compact as compact_run
 from seo_connect.campaigns import CampaignStore, prepare as prepare_campaign
 from seo_connect.apitokens import ApiTokenStore, TokenError, public as token_public
 from seo_connect.mcpserver import McpServer, Tool, ToolError
+from seo_connect.jobs import JobError, Jobs
 from seo_connect.planner import clean_keyword, is_foreign
-from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers
+from seo_connect.manual_answers import MAX_ANSWER_CHARS, MAX_ANSWERS_PER_QUESTION, ManualAnswers, scoped
 from seo_connect.answer_writer import AiAnswers, answers_for
 from seo_connect.youtube_account import (PendingSignIns, YouTubeAccount, YouTubeAuthError, auth_url,
                                             client_configured, exchange, start_loopback)
@@ -94,6 +98,7 @@ PROJECTS_FILE = Path(__file__).parent / "data" / "projects.json"
 # The project and its settings for the request being handled (set by the middleware, read by the routes).
 CURRENT_PROJECT: ContextVar[str] = ContextVar("current_project", default="")
 CURRENT_SETTINGS: ContextVar[Settings | None] = ContextVar("current_settings", default=None)
+MCP_BASE: ContextVar[str] = ContextVar("mcp_base", default="")  # https://host of the MCP request
 _HASHTAG = re.compile(r"^[0-9A-Za-z_]{1,100}$")
 _HTTP_URL = r"^https?://"
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
@@ -107,6 +112,26 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
 }
+
+
+class CalendarItemPatch(BaseModel):
+    """A teammate's edit to one saved calendar post (module level: request models must resolve for FastAPI)."""
+    model_config = {"extra": "forbid"}
+    date: str | None = None
+    title: str | None = Field(None, max_length=200)
+    status: str | None = None
+    owner: str | None = Field(None, max_length=80)
+    brief: dict | None = None
+    blog_article: dict | None = None
+
+
+class CampaignArticleBody(BaseModel):
+    """A written blog article kept with its campaign slot; null removes it."""
+    article: dict | None = None
+
+
+class PropertyBody(BaseModel):
+    property_id: str = Field(min_length=1, max_length=40)
 
 
 class SearchBody(BaseModel):
@@ -168,6 +193,17 @@ class PlanBody(KeywordBody):
             raise ValueError("posts per week must be between 0 and 7")
         if not any(value.values()):
             raise ValueError("pick at least one channel")
+        return value
+
+    funnel_mix: dict[str, int] | None = None  # percent per stage, e.g. {"TOFU": 40, "MOFU": 35, "BOFU": 25}
+
+    @field_validator("funnel_mix")
+    @classmethod
+    def _valid_mix(cls, value: dict[str, int] | None) -> dict[str, int] | None:
+        if value is None:
+            return value
+        if set(value) - set(FUNNEL_STAGES) or any(not 0 <= n <= 100 for n in value.values()):
+            raise ValueError("funnel_mix takes TOFU, MOFU and BOFU, each 0-100")
         return value
 
 
@@ -503,14 +539,20 @@ class TokenRevokeBody(BaseModel):
 
 
 MCP_INSTRUCTIONS = (
-    "SEO Connect is a healthcare marketing team's research and planning tool. These tools read what the team "
-    "has saved in one project: blog plans (30 days of topics across the TOFU / MOFU / BOFU funnel), campaign "
-    "plans (a content calendar with a brief per slot), keyword research runs and social listening runs (audience "
-    "questions, pain points, trending topics, sentiment), plus live Google Trends and what is trending now. "
-    "Start with list_projects, then pass `project` to the other tools (the account's default project is used "
-    "when it is left out). The list_ tools return summaries with ids; the get_ tools return one item in full. "
-    "Everything is read-only. Content for publishing must follow the NMC advertising rules the plans already "
-    "carry (no success-rate claims, guarantees or testimonials), and a person signs off before anything is posted.")
+    "SEO Connect is a healthcare marketing team's research and planning tool, organised in projects (one per "
+    "brand, e.g. Indira IVF, Abha Surgy). Start with list_projects and pass `project` to every other tool.\n"
+    "Read tools: saved blog plans, campaign plans, keyword research runs, social listening runs and content "
+    "calendars, plus live Google Trends and what is trending now.\n"
+    "Write tools, for a full monthly content calendar without the app's paid AI: "
+    "(1) run_keyword_research to see what people search; (2) create_calendar builds the month (Instagram, YouTube, "
+    "blog, Facebook, Google Business Profile) from keyword research with a TOFU / MOFU / BOFU mix and returns the "
+    "posts plus a writing guide (brand, clinic facts, NMC rules, per-format and per-funnel instructions); "
+    "(3) YOU write each post (hook, script or outline or slides, on-screen text, caption, hashtags, CTA, "
+    "language, notes) following that guide and save them with save_calendar_posts, up to 20 at a time, until "
+    "to_write is 0; (4) get_calendar_export_link gives the Excel (Read Me, Calendar, Month View, Summary, Search "
+    "Insights). A post with an NMC claim pattern is refused with the reason: rewrite it and send it again. "
+    "All content must follow the NMC advertising rules (no superlatives, success rates, guarantees, "
+    "testimonials, offers or fear) and a person signs off before anything is posted.")
 
 
 def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None,
@@ -526,12 +568,43 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     # Blocks DNS-rebinding: a malicious site can't drive this server through the browser.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     searches = asyncio.Semaphore(2)  # protects API quotas from a burst of clicks
+    jobs = Jobs()  # long actions run in the background: no proxy timeouts, and Cancel stops the server work
+
+    async def respond(request: Request, kind: str, work) -> Any:
+        """Run `work` now (plain request) or as a background job (?job=1: 202 + job id to poll)."""
+        if request.query_params.get("job") != "1":
+            return await work
+        user = getattr(request.state, "user", None)
+        try:
+            view = jobs.start(work, kind=kind, owner=(user or {}).get("id") or "", project=P())
+        except JobError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return JSONResponse(view, status_code=202)
+
+    def job_owner(request: Request) -> str:
+        return (getattr(request.state, "user", None) or {}).get("id") or ""
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str, request: Request) -> Response:
+        try:
+            return JSONResponse(jsonable_encoder(jobs.get(job_id, job_owner(request))))
+        except JobError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    @app.delete("/api/jobs/{job_id}")
+    async def cancel_job(job_id: str, request: Request) -> dict:
+        try:
+            return jobs.cancel(job_id, job_owner(request))
+        except JobError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     # PostgreSQL when connected (DB_HOST in .env), otherwise JSON files; no file (tests) = in memory only.
     table = db.table if db is not None else (lambda name: None)
     store = SearchStore(store_dir, table=table("searches"))
     manual = ManualAnswers(manual_answers_file, table=table("manual_answers"))
     projects = ProjectStore(projects_file, table=table("projects"))
-    roles = RbacStore(db if getattr(db, "supports_sql", False) else None)  # actions, pages, page_actions, roles, role_permissions, user_roles (like the marketing agent)
+    store.default_project = projects.default_id  # searches are capped per project
+    roles = RbacStore(db if getattr(db, "supports_sql", False) else None,
+                      path=roles_file if not getattr(db, "supports_sql", False) else None)  # actions, pages, page_actions, roles, role_permissions, user_roles (like the marketing agent)
     images = S3Storage(settings)
     youtube_accounts: dict[str, YouTubeAccount] = {}
 
@@ -651,10 +724,15 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                     return JSONResponse({"detail": "Cross-origin request refused."}, status_code=403)
         return await call_next(request)
 
+    def scope() -> str:
+        """Answer-store scope of the current project ("" = the default project, see manual_answers.scoped)."""
+        return "" if P() == projects.default_id else P()
+
     def with_manual_answers(payload: dict) -> dict:
         for q in payload.get("insights", {}).get("open_queries", []):
-            q["manual_answers"] = manual.get(q.get("answer_key", ""))
-            q["ai_answer"] = ai_answers.get(q.get("answer_key", ""))
+            key = scoped(scope(), q.get("answer_key", ""))
+            q["manual_answers"] = manual.get(key)
+            q["ai_answer"] = ai_answers.get(key)
         return payload
 
     @app.middleware("http")
@@ -762,28 +840,92 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             raise HTTPException(status_code=404, detail="search not found")
         return Response(status_code=204)
 
-    @app.post("/api/plan")
-    async def plan(body: PlanBody) -> dict:
-        """Google research (with region) + YouTube research, then a channel-wise monthly calendar."""
-        base = dict(country=body.country.lower(), language=body.language.lower())
-        engine = KeywordEngine(S(), transport=transport)
+    calendars = CalendarStore(table("calendars"), folder=(audits_dir.parent / "calendars") if audits_dir else None)
+    calendar_locks: dict[str, asyncio.Lock] = {}
+
+    async def make_calendar(settings_: Settings, project_id: str, by: str | None, *, keyword: str, month: str,
+                            cadence: dict[str, int], region: str | None, country: str, language: str,
+                            include_serp: bool = False, funnel_mix: dict | None = None) -> dict:
+        """Google (+ YouTube) research, both saved as research runs, then the calendar, saved. No Claude call."""
+        base = dict(country=country.lower(), language=language.lower())
+        engine = KeywordEngine(settings_, transport=transport)
         async with searches:
+            google = await engine.run(KeywordRequest(keyword=keyword, include_serp=include_serp, region=region, **base))
+            youtube = None
+            if cadence.get("youtube") or cadence.get("instagram"):
+                try:
+                    youtube = await engine.run(KeywordRequest(keyword=keyword, source="youtube", **base))
+                except FetchError:
+                    youtube = None  # the calendar still works from Google ideas alone
+        google["id"] = store.save({**google, "project_id": project_id, "origin": "calendar"})
+        if youtube:
+            youtube["id"] = store.save({**youtube, "project_id": project_id, "origin": "calendar"})
+        calendar_plan = build_calendar(month, google["keyword"], google, youtube, cadence, region,
+                                       country=country, funnel_mix=funnel_mix)
+        calendar = new_calendar(calendar_plan, google, youtube, project_id=project_id, by=by,
+                                country=country.lower(), language=language.lower())
+        await asyncio.to_thread(calendars.save, calendar)
+        return {"research": google, "youtube": youtube, "plan": calendar["plan"], "calendar": calendar}
+
+    @app.get("/api/calendars")
+    async def list_calendars() -> dict:
+        return {"items": await asyncio.to_thread(calendars.list, P(), projects.default_id)}
+
+    def own_calendar(calendar_id: str) -> dict:
+        found = calendars.get(calendar_id)
+        if not in_project(found):
+            raise HTTPException(status_code=404, detail="calendar not found")
+        return found
+
+    @app.get("/api/calendars/{calendar_id}")
+    async def get_calendar(calendar_id: str) -> dict:
+        return await asyncio.to_thread(own_calendar, calendar_id)
+
+    @app.get("/api/calendars/{calendar_id}/xlsx")
+    async def calendar_xlsx(calendar_id: str) -> Response:
+        cal = await asyncio.to_thread(own_calendar, calendar_id)
+        content = plan_to_xlsx(cal["plan"], cal.get("keywords") or [], cal.get("clusters") or [])
+        name = re.sub(r"[^a-z0-9]+", "-", str(cal.get("seed") or "plan").lower()).strip("-") or "plan"
+        month = re.sub(r"[^0-9-]", "", str(cal.get("month") or ""))
+        return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="content-calendar-{name}-{month}.xlsx"'})
+
+    @app.patch("/api/calendars/{calendar_id}/items/{item_id}")
+    async def patch_calendar_item(calendar_id: str, item_id: str, body: CalendarItemPatch, request: Request) -> dict:
+        """Save one post's edit: reschedule, title, status, owner, or a generated brief / blog article."""
+        user = getattr(request.state, "user", None)
+        async with calendar_locks.setdefault(calendar_id, asyncio.Lock()):  # one writer per calendar
+            cal = await asyncio.to_thread(own_calendar, calendar_id)
             try:
-                google = await engine.run(KeywordRequest(keyword=body.keyword, include_serp=body.include_serp,
-                                                         region=body.region, **base))
-                youtube = None
-                if body.cadence.get("youtube") or body.cadence.get("instagram"):
-                    try:
-                        youtube = await engine.run(KeywordRequest(keyword=body.keyword, source="youtube", **base))
-                    except FetchError:
-                        youtube = None  # the calendar still works from Google ideas alone
+                item = update_item(cal, item_id, body.model_dump(exclude_unset=True), by=user["name"] if user else None)
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail="Post not found in this calendar.") from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            except FetchError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-        calendar_plan = build_calendar(body.month, google["keyword"], google, youtube, body.cadence, body.region,
-                                       country=body.country)
-        return {"research": google, "youtube": youtube, "plan": calendar_plan}
+            await asyncio.to_thread(calendars.save, cal)
+        return {"item": item, **progress(cal)}
+
+    @app.delete("/api/calendars/{calendar_id}", status_code=204)
+    async def delete_calendar(calendar_id: str) -> Response:
+        await asyncio.to_thread(own_calendar, calendar_id)
+        await asyncio.to_thread(calendars.delete, calendar_id)
+        return Response(status_code=204)
+
+    @app.post("/api/plan")
+    async def plan(body: PlanBody, request: Request) -> dict:
+        """Google research (with region) + YouTube research, then a channel-wise monthly calendar, saved."""
+        user = getattr(request.state, "user", None)
+        try:
+            made = await make_calendar(S(), P(), user["name"] if user else None, keyword=body.keyword, month=body.month,
+                                       cadence=body.cadence, region=body.region, country=body.country,
+                                       language=body.language, include_serp=body.include_serp,
+                                       funnel_mix=body.funnel_mix)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FetchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"research": made["research"], "youtube": made["youtube"], "plan": made["plan"],
+                "calendar_id": made["calendar"]["id"]}
 
     @app.post("/api/brief")
     async def brief(body: ScriptBody) -> dict:
@@ -850,7 +992,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                 audits[f.stem] = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-    auditing = asyncio.Semaphore(1)  # one crawl at a time: polite to the site and to this server
+    auditing = asyncio.Semaphore(2)  # two crawls at a time, the rest queue: polite to sites and to this server
 
     def audit_summary(audit_id: str, a: dict) -> dict:
         return {"id": audit_id, "site": a["site"], "audited_at": a["audited_at"], "pages_crawled": a["pages_crawled"],
@@ -864,10 +1006,11 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return audit if in_project(audit) else None
 
     @app.post("/api/audit")
-    async def run_audit(body: AuditBody, request: Request) -> dict:
-        if auditing.locked():
-            raise HTTPException(status_code=429, detail="Another audit is running. Try again in a minute.")
-        async with auditing:
+    async def run_audit(body: AuditBody, request: Request) -> Any:
+        return await respond(request, "audit", audit_work(body, request))
+
+    async def audit_work(body: AuditBody, request: Request) -> dict:
+        async with auditing:  # waits its turn (the page shows it as running) instead of refusing
             try:
                 kwargs = {"transport": transport, "pagespeed_key": S().pagespeed_api_key}
                 if audit_resolve:
@@ -920,7 +1063,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return Response(status_code=204)
 
     @app.post("/api/regional")
-    async def regional(body: RegionalBody) -> dict:
+    async def regional(body: RegionalBody, request: Request) -> Any:
+        return await respond(request, "regional", regional_work(body))
+
+    async def regional_work(body: RegionalBody) -> dict:
         """Live web research on a territory for one month (Claude + web search), cached 14 days."""
         territory = _territory(body.territory)
         try:
@@ -957,7 +1103,12 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return await asyncio.to_thread(blog_plan_or_404, plan_id)
 
     @app.post("/api/blog-plans")
-    async def create_blog_plan(body: BlogPlanBody, request: Request) -> dict:
+    async def create_blog_plan(body: BlogPlanBody, request: Request) -> Any:
+        if not S().anthropic_api_key and os.getenv("SEO_CONNECT_DUMMY_DATA") != "1":
+            raise HTTPException(status_code=503, detail="Set ANTHROPIC_API_KEY in .env to plan blog topics.")
+        return await respond(request, "blog-plan", blog_plan_work(body, request))
+
+    async def blog_plan_work(body: BlogPlanBody, request: Request) -> dict:
         """Real searches for the project's keywords -> Claude topics per funnel stage -> no repeats -> saved plan."""
         busy = planning_now.get(P())
         if busy:
@@ -1160,7 +1311,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return Response(status_code=204)
 
     @app.post("/api/campaign")
-    async def campaign(body: CampaignBody, http_request: Request) -> dict:
+    async def campaign(body: CampaignBody, http_request: Request) -> Any:
+        return await respond(http_request, "campaign", campaign_work(body, http_request))
+
+    async def campaign_work(body: CampaignBody, http_request: Request) -> dict:
         """Regional research (cached) + keywords (Studio or a fresh search) + Google Trends + social listening
         -> Claude plan with a brief per slot. Trends and social listening are optional; a plan is never refused
         because one of them is missing."""
@@ -1207,6 +1361,26 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             logging.getLogger("server").warning("campaign plan not saved", exc_info=True)
         return result
 
+    @app.put("/api/campaigns/{plan_id}/items/{index}/article")
+    async def save_campaign_article(plan_id: str, index: int, body: CampaignArticleBody, request: Request) -> dict:
+        """A written blog article, kept with its slot so reopening the campaign never pays for it again."""
+        if body.article is not None and len(json.dumps(body.article, ensure_ascii=False)) > 400_000:
+            raise HTTPException(status_code=400, detail="The article is too large to save.")
+        user = getattr(request.state, "user", None)
+        async with calendar_locks.setdefault(f"campaign:{plan_id}", asyncio.Lock()):
+            saved = await asyncio.to_thread(campaigns.get, plan_id)
+            if not in_project(saved):
+                raise HTTPException(status_code=404, detail="campaign not found")
+            items = (saved.get("plan") or {}).get("items") or []
+            if not 0 <= index < len(items):
+                raise HTTPException(status_code=404, detail="slot not found")
+            if body.article is None:
+                items[index].pop("blog_article", None)
+            else:
+                items[index]["blog_article"] = {**body.article, "saved_by": user["name"] if user else None}
+            await asyncio.to_thread(campaigns.save, saved)
+        return {"saved": True, "written": sum(1 for i in items if i.get("blog_article"))}
+
     @app.post("/api/plan/xlsx")
     async def plan_xlsx(body: ExportBody) -> Response:
         if len(body.plan.get("items", [])) > 2000:
@@ -1224,7 +1398,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         return {"items": await asyncio.to_thread(social_runs.list, P(), projects.default_id)}
 
     @app.post("/api/search")
-    async def search(body: SearchBody, http_request: Request) -> dict:
+    async def search(body: SearchBody, http_request: Request) -> Any:
+        return await respond(http_request, "social", search_work(body, http_request))
+
+    async def search_work(body: SearchBody, http_request: Request) -> dict:
         query, geo = body.query, None
         if body.location:
             place = resolve_place(body.location.replace(",", " "))
@@ -1252,11 +1429,11 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     @app.get("/api/manual-answers")
     async def list_manual_answers() -> dict:
         """Every pasted answer, keyed by answer_key (also used to refresh results files opened from disk)."""
-        return {"answers": {k: v["answers"] for k, v in manual.all().items()}}
+        return {"answers": {k: v["answers"] for k, v in manual.all(scope()).items()}}
 
     @app.put("/api/manual-answers")
     async def save_manual_answers(body: ManualAnswersBody) -> dict:
-        return manual.set(body.source_url, body.question, body.answers)
+        return manual.set(body.source_url, body.question, body.answers, scope=scope())
 
     @app.post("/api/open-answers")
     async def open_answers(body: OpenAnswersBody) -> dict:
@@ -1265,9 +1442,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         try:
             if body.generate:
                 async with writing:
-                    found = await answers_for(S(), ai_answers, items, generate=True, refresh=body.refresh)
+                    found = await answers_for(S(), ai_answers, items, generate=True, refresh=body.refresh,
+                                              scope=scope())
             else:
-                found = await answers_for(S(), ai_answers, items, generate=False)
+                found = await answers_for(S(), ai_answers, items, generate=False, scope=scope())
         except ScriptGenError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"answers": found, "writer": bool(S().anthropic_api_key)}
@@ -1277,6 +1455,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
     # YouTube and Google Analytics share one Google OAuth client and its registered callback; the sign-in's
     # state says which one it was for.
     analytics_states: set[str] = set()
+    youtube_pages: dict[str, str] = {}  # sign-in state -> the page it started from (Reply queue or Projects)
 
     def finish_google(query: dict[str, str]) -> str:
         state = query.get("state", "")
@@ -1287,19 +1466,20 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     def finish_youtube(query: dict[str, str]) -> str:
         """Complete a sign-in from Google's callback; returns where to send the browser."""
+        page = youtube_pages.pop(query.get("state", ""), "replies")
         pending = sign_ins.take(query.get("state", ""))
         if not pending:
-            return "/?youtube=expired#replies"
+            return f"/?youtube=expired#{page}"
         redirect, return_to, project_id = pending
         if query.get("error") or not query.get("code"):
-            return f"{return_to}/?youtube=cancelled#replies"
+            return f"{return_to}/?youtube=cancelled#{page}"
         try:
             got = exchange(S(), query["code"], redirect, transport=google_transport)
         except YouTubeAuthError as exc:
             logging.getLogger("server").warning("YouTube connect failed: %s", exc)
-            return f"{return_to}/?youtube=failed#replies"
+            return f"{return_to}/?youtube=failed#{page}"
         youtube_for(project_id or projects.default_id).save(got["refresh_token"], got["email"])
-        return f"{return_to}/?youtube=connected#replies"
+        return f"{return_to}/?youtube=connected#{page}"
 
     def finish_analytics(query: dict[str, str]) -> str:
         pending = sign_ins.take(query.get("state", ""))
@@ -1318,9 +1498,9 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         ga_reports.drop(project_id)
         return f"{return_to}/?analytics=connected#analytics"
 
-    def google_sign_in(request: Request, kind: str) -> Response:
+    def google_sign_in(request: Request, kind: str, back: str = "replies") -> Response:
         """Send the browser to Google; kind is 'youtube' or 'analytics' (where the result is shown)."""
-        page = "replies" if kind == "youtube" else "analytics"
+        page = (back if back in ("replies", "projects") else "replies") if kind == "youtube" else "analytics"
         if not client_configured(S()):
             return RedirectResponse(f"/?{kind}=no-client#{page}", status_code=303)
         base = str(request.base_url).rstrip("/")
@@ -1338,6 +1518,9 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         if kind == "analytics":
             analytics_states.add(state)
             return RedirectResponse(ga.auth_url(S(), redirect, state), status_code=303)
+        if len(youtube_pages) > 200:  # abandoned sign-ins
+            youtube_pages.clear()
+        youtube_pages[state] = page
         return RedirectResponse(auth_url(S(), redirect, state), status_code=303)
 
     @app.get("/api/youtube/account")
@@ -1348,8 +1531,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
                 "source": "env" if connected_in_env else "app", "client_configured": client_configured(S())}
 
     @app.get("/api/youtube/connect", include_in_schema=False)
-    async def youtube_connect(request: Request) -> Response:
-        return google_sign_in(request, "youtube")
+    async def youtube_connect(request: Request, back: str = "replies") -> Response:
+        return google_sign_in(request, "youtube", back)
 
     @app.get("/api/youtube/callback", include_in_schema=False)
     async def youtube_callback(request: Request) -> Response:
@@ -1391,9 +1574,6 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         except ga.AnalyticsError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"properties": found}
-
-    class PropertyBody(BaseModel):
-        property_id: str = Field(min_length=1, max_length=40)
 
     @app.put("/api/analytics/property")
     async def analytics_property(body: PropertyBody) -> dict:
@@ -1676,7 +1856,10 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         owner = lambda x: (x.get("project_id") or projects.default_id) == project_id  # noqa: E731
         audits_n = (sum(1 for _, m in audit_table.list_meta(5000) if m and owner(m)) if audit_table is not None
                     else sum(1 for a in audits.values() if owner(a)))
-        return (sum(1 for s in store.list() if owner(s)) + len(replies.list(project_id, projects.default_id)) + audits_n)
+        others = sum(len(st.list(project_id, projects.default_id))
+                     for st in (blog_plans, campaigns, calendars, social_runs))
+        return (sum(1 for s in store.list() if owner(s)) + len(replies.list(project_id, projects.default_id)) + audits_n
+                + others)
 
     @app.get("/api/projects")
     async def list_projects(request: Request) -> dict:
@@ -1738,6 +1921,8 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             raise HTTPException(status_code=404, detail="Project not found.")
         project_call(projects.delete, project_id, items_in(project_id))
         youtube_for(project_id).clear()
+        analytics_for(project_id).clear()  # the Google Analytics sign-in goes with the project
+        ga_reports.drop(project_id)
         return Response(status_code=204)
 
     # ------------------------------------------------------------ reply queue (ORM)
@@ -1901,7 +2086,116 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
             return dummy_trending(geo)
         return await trending_now(settings_for(mcp_project(caller, None)["id"]), geo, transport=transport)
 
+    def caller_name(caller: dict) -> str | None:
+        return caller.get("name") or caller.get("email")
+
+    async def t_research(args: dict, caller: dict) -> dict:
+        project = mcp_project(caller, args.get("project"))
+        seed = str(args.get("keyword") or "").strip()[:100]
+        region = (str(args.get("region") or "").strip() or None)
+        if region and not re.fullmatch(_PLACE, region):
+            raise ToolError("Region may only contain letters, spaces and . , & ' -")
+        request = KeywordRequest(keyword=seed, source=args.get("source") or "google",
+                                 country=str(args.get("country") or "in").lower()[:2],
+                                 language=str(args.get("language") or "en").lower()[:5], region=region)
+        try:
+            async with searches:
+                result = await KeywordEngine(settings_for(project["id"]), transport=transport).run(request)
+        except (ValueError, FetchError) as exc:
+            raise ToolError(str(exc)) from exc
+        run_id = store.save({**result, "project_id": project["id"]})
+        per_stage: dict[str, list[str]] = {f: [] for f in FUNNEL_STAGES}
+        for k in sorted(result.get("keywords", []), key=lambda k: k.get("position") or 99):
+            stage = {"awareness": "TOFU", "consideration": "MOFU", "decision": "BOFU"}.get(k.get("funnel"), "TOFU")
+            if len(per_stage[stage]) < 40:
+                per_stage[stage].append(k["keyword"])
+        return {"id": run_id, "project": project["id"], "keyword": result.get("keyword"), "source": request.source,
+                "total_keywords": result.get("total_keywords"), "counts": result.get("counts"),
+                "intents": result.get("intents"), "top_keywords_by_funnel": per_stage,
+                "clusters": [{"topic": c.get("topic"), "size": c.get("size"), "examples": c.get("keywords", [])[:8]}
+                             for c in result.get("clusters", [])[:25]],
+                "people_also_ask": [q.get("question") for q in result.get("people_also_ask", [])][:15],
+                "note": "Saved as a research run. Full list: get_keyword_research with this id."}
+
+    def calendar_reply(cal: dict, project: dict, *, with_guide: bool) -> dict:
+        items = cal["plan"].get("items", [])
+        out = {"id": cal["id"], "project": project["id"], "seed": cal.get("seed"), "month": cal.get("month"),
+               "region": cal.get("region"), "funnel_mix": cal["plan"].get("funnel_mix"),
+               "funnel_split": cal["plan"].get("funnel_split"), **progress(cal),
+               "posts": [post_view(i) for i in items]}
+        if with_guide:
+            out["guide"] = brief_guide(project, for_institution(SYSTEM_PROMPT, settings_for(project["id"])))
+        return out
+
+    async def t_create_calendar(args: dict, caller: dict) -> dict:
+        project = mcp_project(caller, args.get("project"))
+        try:
+            body = PlanBody(keyword=args.get("keyword") or "", month=args.get("month") or "",
+                            region=args.get("region") or None, country=args.get("country") or "in",
+                            language=args.get("language") or "en",
+                            cadence=args.get("cadence") or dict(DEFAULT_CADENCE), funnel_mix=args.get("funnel_mix"))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        try:
+            made = await make_calendar(settings_for(project["id"]), project["id"], caller_name(caller),
+                                       keyword=body.keyword, month=body.month, cadence=body.cadence,
+                                       region=body.region, country=body.country, language=body.language,
+                                       funnel_mix=body.funnel_mix)
+        except (ValueError, FetchError) as exc:
+            raise ToolError(str(exc)) from exc
+        return calendar_reply(made["calendar"], project, with_guide=True)
+
+    def mcp_calendar(args: dict, caller: dict) -> tuple[dict, dict]:
+        project = mcp_project(caller, args.get("project"))
+        cal = calendars.get(str(args.get("id") or ""))
+        if not owned(cal, project):
+            raise ToolError(f"No calendar with id '{args.get('id')}' in project {project['id']}. Call list_calendars.")
+        return cal, project
+
+    async def t_get_calendar(args: dict, caller: dict) -> dict:
+        cal, project = await asyncio.to_thread(mcp_calendar, args, caller)
+        out = calendar_reply(cal, project, with_guide=bool(args.get("include_guide", True)))
+        if args.get("include_content"):
+            out["content"] = {i["id"]: i["brief"]["content"] for i in cal["plan"].get("items", [])
+                              if (i.get("brief") or {}).get("content")}
+        return out
+
+    async def t_save_posts(args: dict, caller: dict) -> dict:
+        posts = args.get("posts")
+        if not isinstance(posts, list) or not posts:
+            raise ToolError("Send `posts`: a list of up to 20 posts, each with the item_id from get_calendar.")
+        if len(posts) > MAX_POSTS_PER_SAVE:
+            raise ToolError(f"At most {MAX_POSTS_PER_SAVE} posts per call: send the rest in another call.")
+        async with calendar_locks.setdefault(str(args.get("id")), asyncio.Lock()):  # one writer per calendar
+            cal, project = await asyncio.to_thread(mcp_calendar, args, caller)
+            result = apply_posts(cal, posts, by=caller_name(caller))
+            if result["saved"]:
+                await asyncio.to_thread(calendars.save, cal)
+        left = [i["id"] for i in cal["plan"].get("items", []) if not (i.get("brief") or {}).get("content")]
+        return {**result, "next_to_write": left[:MAX_POSTS_PER_SAVE]}
+
+    async def t_export_link(args: dict, caller: dict) -> dict:
+        cal, project = await asyncio.to_thread(mcp_calendar, args, caller)
+        base = MCP_BASE.get() or ""
+        return {"url": f"{base}/api/calendars/{cal['id']}/xlsx?project={project['id']}", **progress(cal),
+                "note": "Opens in a browser signed in to SEO Connect (same account, with access to this project)."}
+
     perm = lambda *tags: frozenset(tags)  # noqa: E731 - any one of these permissions
+    CAL_ID = {"id": {"type": "string", "description": "Calendar id from create_calendar or list_calendars."}}
+    POST_SCHEMA = {"type": "object", "required": ["item_id"], "properties": {
+        "item_id": {"type": "string"}, "title": {"type": "string"}, "hook": {"type": "string"},
+        "script": {"type": "array", "items": {"type": "object", "properties": {
+            "scene": {"type": "string"}, "visual": {"type": "string"}, "voiceover": {"type": "string"},
+            "on_screen_text": {"type": "string"}}}},
+        "outline": {"type": "array", "items": {"type": "object", "properties": {
+            "part": {"type": "string"}, "purpose": {"type": "string"}}}},
+        "slides": {"type": "array", "items": {"type": "object", "properties": {
+            "slide": {"type": "string"}, "headline": {"type": "string"}, "text": {"type": "string"}}}},
+        "on_screen_text": {"type": "string"}, "caption": {"type": "string"},
+        "hashtags": {"type": "array", "items": {"type": "string"}}, "cta": {"type": "string"},
+        "language": {"type": "string"}, "image_prompt": {"type": "string"}, "notes": {"type": "string"},
+        "content_class": {"type": "string", "enum": ["A", "B", "C"]},
+        "placeholders": {"type": "array", "items": {"type": "string"}}}}
     mcp_server = McpServer("seo-connect", "1.0", MCP_INSTRUCTIONS, allowed=lambda user, tags: bool(tags & perms_of(user)), tools=[
         Tool("list_projects", "The projects (brands / institutions) this account can open, and the default one.", t_projects),
         Tool("list_blog_plans", "Saved blog plans of a project, newest first: month, place, topic count and funnel split.",
@@ -1937,6 +2231,45 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
              "and Reddit hot posts.", t_trending,
              {"country": {"type": "string", "description": "Two-letter country code, default IN."}},
              permission=perm("RESEARCH_TRENDS_VIEW")),
+        Tool("run_keyword_research", "Run new keyword research (Google or YouTube autocomplete, 100+ modifiers) for a "
+             "project and save it: totals, the top keywords per funnel stage (TOFU / MOFU / BOFU), topic clusters "
+             "and People also ask. Uses no AI.", t_research,
+             {"keyword": {"type": "string", "description": "Seed keyword, e.g. 'ivf' or 'ivf cost'."},
+              "source": {"type": "string", "enum": ["google", "youtube"]},
+              "region": {"type": "string", "description": "City or state for local searches, e.g. 'Kolkata' (optional)."},
+              "country": {"type": "string", "description": "Two-letter country code, default 'in'."},
+              "language": {"type": "string", "description": "Language code, default 'en'."}, **PROJECT_ARG},
+             ["keyword"], perm("RESEARCH_KEYWORDS_RUN"), read_only=False),
+        Tool("create_calendar", "Build and save a monthly content calendar for a project from fresh keyword research "
+             "(Google + YouTube), with a TOFU / MOFU / BOFU mix and state festivals. Returns every post (id, date, "
+             "channel, format, funnel stage, keyword, title) and the writing guide. Then write the posts and save "
+             "them with save_calendar_posts.", t_create_calendar,
+             {"keyword": {"type": "string", "description": "Seed keyword, e.g. 'ivf'."},
+              "month": {"type": "string", "description": "YYYY-MM, e.g. 2027-01."},
+              "region": {"type": "string", "description": "City or state (optional): local searches and festivals."},
+              "cadence": {"type": "object", "description": "Posts per week per channel (0-7): instagram, youtube, "
+                          "blog, facebook, gbp. Default instagram 4, youtube 2, blog 3, facebook 2, gbp 1.",
+                          "additionalProperties": {"type": "integer"}},
+              "funnel_mix": {"type": "object", "description": "Percent of posts per stage, e.g. "
+                             "{\"TOFU\": 40, \"MOFU\": 35, \"BOFU\": 25} (the default).",
+                             "additionalProperties": {"type": "integer"}},
+              "country": {"type": "string"}, "language": {"type": "string"}, **PROJECT_ARG},
+             ["keyword", "month"], perm("CAMPAIGNS_CALENDAR_RUN"), read_only=False),
+        Tool("list_calendars", "Saved content calendars of a project, newest first: seed, month, funnel split and how "
+             "many posts are written.", lister(lambda p: calendars.list(p["id"], projects.default_id)), PROJECT_ARG,
+             permission=perm("CAMPAIGNS_CALENDAR_VIEW")),
+        Tool("get_calendar", "One content calendar: every post with its id, date, channel, format, funnel stage, keyword, "
+             "title and whether it is written, plus the writing guide. include_content adds what was written.",
+             t_get_calendar, {**CAL_ID, "include_guide": {"type": "boolean"}, "include_content": {"type": "boolean"},
+                              **PROJECT_ARG}, ["id"], perm("CAMPAIGNS_CALENDAR_VIEW")),
+        Tool("save_calendar_posts", "Save the content you wrote for up to 20 posts of a calendar (hook, script / "
+             "outline / slides, on-screen text, caption, hashtags, CTA, language, image prompt, notes). Each post "
+             "is checked for NMC claim patterns; refused posts come back with the reason. Returns what is left.",
+             t_save_posts, {**CAL_ID, "posts": {"type": "array", "items": POST_SCHEMA, "maxItems": MAX_POSTS_PER_SAVE},
+                            **PROJECT_ARG}, ["id", "posts"], perm("CAMPAIGNS_CALENDAR_RUN"), read_only=False),
+        Tool("get_calendar_export_link", "Download link for a calendar's Excel: Read Me, Calendar (hook, script, "
+             "caption, CTA, status per post), Month View, Summary and Search Insights.", t_export_link,
+             {**CAL_ID, **PROJECT_ARG}, ["id"], perm("CAMPAIGNS_CALENDAR_VIEW")),
     ])
 
     def mcp_caller(request: Request) -> dict | None:
@@ -1947,6 +2280,7 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
 
     @app.post("/mcp", include_in_schema=False)
     async def mcp_endpoint(request: Request) -> Response:
+        MCP_BASE.set(mcp_url(request).removesuffix("/mcp"))  # for links the tools hand out
         caller = await asyncio.to_thread(mcp_caller, request)
         if caller is None:
             return JSONResponse({"error": "invalid_token",
@@ -1996,6 +2330,9 @@ def main() -> None:
                     raise
     if args.no_login and args.host not in _LOOPBACK:
         raise SystemExit("--no-login is only allowed when listening on 127.0.0.1/localhost.")
+    if args.dummy_data and args.host not in _LOOPBACK:
+        raise SystemExit("--dummy-data is only allowed when listening on 127.0.0.1/localhost (it shows every "
+                         "project's data to everyone).")
     use_system_certificates()  # corporate HTTPS inspection: trust the Windows certificate store
 
     import uvicorn
@@ -2011,7 +2348,13 @@ def main() -> None:
     if args.host not in _LOOPBACK:
         logging.warning("Listening on %s over plain HTTP. Passwords cross the network unencrypted unless nginx "
                         "terminates HTTPS in front of this server.", args.host)
-        allowed = ["*"]
+        if args.host not in ("0.0.0.0", "::"):
+            allowed = [*(allowed or ["127.0.0.1", "localhost", "[::1]"]), args.host]
+        elif not extra_hosts:
+            # Accepting any Host header would switch off DNS-rebinding protection: name the hosts instead.
+            raise SystemExit("Listening on all interfaces needs ALLOWED_HOSTS in .env: the names or IPs people use "
+                             "to open SEO Connect, e.g. ALLOWED_HOSTS=seo.example.com,10.0.0.5 (use * only if "
+                             "you accept the risk).")
 
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}"
     settings = Settings.from_env(args.env_file)
@@ -2021,6 +2364,8 @@ def main() -> None:
         raise SystemExit(f"Can't reach the database {settings.db_name} at {settings.db_host}:{settings.db_port} "
                          f"({type(exc).__name__}). If it is the UAT server, check the SSH tunnel on port "
                          f"{settings.db_port} is running, or remove DB_HOST from .env to use local files.") from None
+    if db is not None and args.dummy_data:
+        raise SystemExit("--dummy-data can't run against a database: remove DB_HOST from .env for a demo.")
     if db is not None:
         trends_module.CACHE_TABLE = regional_research.CACHE_TABLE = blogwriter.CACHE_TABLE = db.table("cache")
         print(f"Database: PostgreSQL {settings.db_name} at {settings.db_host}:{settings.db_port}")

@@ -17,7 +17,7 @@ from typing import Any
 import anthropic
 
 from .config import Settings
-from .manual_answers import answer_key
+from .manual_answers import answer_key, scoped
 from .regional import nmc_flags
 from .scriptgen import FALLBACK_BETA, SYSTEM_PROMPT, ScriptGenError, for_institution
 from .utils import utc_now_iso
@@ -139,14 +139,16 @@ class AiAnswers:
 
 
 async def answers_for(settings: Settings, cache: AiAnswers, items: list[dict[str, Any]], *, generate: bool,
-                      refresh: bool = False, client: anthropic.AsyncAnthropic | None = None
+                      refresh: bool = False, client: anthropic.AsyncAnthropic | None = None, scope: str = ""
                       ) -> dict[str, dict[str, Any] | None]:
-    """Cached answers for items; with generate=True, writes the missing ones (or all, with refresh)."""
+    """Cached answers for items; with generate=True, writes the missing ones (or all, with refresh).
+    `scope` is the project (see manual_answers.scoped): a reply written for one brand is never reused by another."""
     keyed = {answer_key(i["source_url"], i["question"]): i for i in items[:MAX_BATCH]}
-    result = {k: (None if refresh else cache.get(k)) for k in keyed}
+    result = {k: (None if refresh else cache.get(scoped(scope, k))) for k in keyed}
     missing = [{"key": k, **keyed[k]} for k, v in result.items() if v is None]
     if generate and missing:
         written = await write_answers(settings, missing, client=client)
-        cache.put_many(written, {k: keyed[k]["question"] for k in written})
+        cache.put_many({scoped(scope, k): v for k, v in written.items()},
+                       {scoped(scope, k): keyed[k]["question"] for k in written})
         result.update(written)
     return result

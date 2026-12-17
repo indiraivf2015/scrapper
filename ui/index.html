@@ -236,7 +236,8 @@
     </form>
     <section id="audit-progress" class="card progress" hidden aria-live="polite">
       <div class="spinner" aria-hidden="true"></div>
-      <div><strong>Auditing…</strong><span class="muted">Crawling pages and checking robots.txt, sitemap, schema and AI access. Usually under a minute.</span></div>
+      <div><strong>Auditing…</strong><span class="muted">Crawling pages and checking robots.txt, sitemap, schema and AI access. Usually 1–3 minutes. <span id="audit-elapsed"></span></span></div>
+      <button id="audit-cancel" class="btn btn-ghost" type="button">Cancel</button>
     </section>
     <div id="audit-result" hidden>
       <div id="audit-scores" class="score-grid"></div>
@@ -594,6 +595,7 @@
 
     <section id="ex-report-page" class="page" hidden>
       <nav class="crumbs" aria-label="Breadcrumb"><a href="#searches">Searches</a><span aria-hidden="true">/</span><span id="ex-crumb"></span></nav>
+      <p id="ex-report-notice" class="notice" role="alert" hidden></p>
       <section id="ex-loading" class="card progress" hidden aria-live="polite">
         <div class="spinner" aria-hidden="true"></div><div><strong>Opening search…</strong></div>
       </section>
@@ -605,8 +607,8 @@
               <p id="ex-sub" class="muted"></p>
             </div>
             <div class="summary-actions">
-              <button id="ex-plan" class="btn btn-primary" type="button">Build content plan</button>
-              <button id="ex-ai" class="btn btn-ghost" type="button" title="Questions people typically ask ChatGPT, Gemini, Claude and Perplexity about this topic. Estimated by AI, not measured.">AI-assistant questions</button>
+              <button id="ex-plan" data-perm-disable="CAMPAIGNS_CALENDAR_RUN" class="btn btn-primary" type="button">Build content plan</button>
+              <button id="ex-ai" data-perm-disable="RESEARCH_KEYWORDS_RUN" class="btn btn-ghost" type="button" title="Questions people typically ask ChatGPT, Gemini, Claude and Perplexity about this topic. Estimated by AI, not measured.">AI-assistant questions</button>
               <button id="ex-copy" class="btn btn-ghost" type="button">Copy all</button>
               <button id="ex-csv" class="btn btn-ghost" type="button">Download CSV</button>
               <button id="ex-xlsx" class="btn btn-ghost" type="button" title="Same columns as an AnswerSocrates export: Type, Modifier, Question, Keyword Label, Search Volume, CPC">Excel (AnswerSocrates format)</button>
@@ -682,6 +684,12 @@
               <option value="hi">Hindi</option>
             </select>
           </label>
+          <fieldset class="span-2 funnel-mix">
+            <legend>Funnel mix <span class="hint">(% of each channel's posts; a stage short of searches is topped up from the others)</span></legend>
+            <label>TOFU % <span class="hint">awareness</span><input id="kw-mix-tofu" type="number" min="0" max="100" value="40"></label>
+            <label>MOFU % <span class="hint">consideration</span><input id="kw-mix-mofu" type="number" min="0" max="100" value="35"></label>
+            <label>BOFU % <span class="hint">decision</span><input id="kw-mix-bofu" type="number" min="0" max="100" value="25"></label>
+          </fieldset>
           <label class="check span-2">
             <input id="kw-serp" type="checkbox">
             <span>Add Google “People also ask” questions <span class="hint">(uses 1 Serper credit)</span></span>
@@ -706,6 +714,17 @@
       <p>We'll group its searches into topics and schedule them across your channels.</p>
     </section>
 
+    <section id="kw-saved" class="card" hidden>
+      <div class="cal-head"><h3>Saved calendars <span id="kw-saved-count" class="muted"></span></h3>
+        <button id="kw-saved-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button></div>
+      <p class="card-sub muted">Every calendar is saved for this project. Posts written by Claude (through Claude access) or with the buttons below show up here.</p>
+      <p id="kw-saved-msg" class="notice" hidden role="status"></p>
+      <div class="table-wrap"><table class="ex-table">
+        <thead><tr><th>Keyword</th><th>Month</th><th>Region</th><th>Funnel (T / M / B)</th><th>Written</th><th>By</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody id="kw-saved-rows"></tbody>
+      </table></div>
+    </section>
+
     <div id="kw-report" hidden>
       <section class="card summary">
         <div class="summary-head">
@@ -714,10 +733,12 @@
             <p id="kw-sub" class="muted"></p>
           </div>
           <div class="summary-actions">
+            <button id="kw-claude" class="btn btn-ghost" type="button" title="Copy a prompt for Claude (claude.ai, Desktop or Code with SEO Connect connected) to write every post for free">Fill with Claude (free)</button>
             <button id="kw-xlsx" class="btn btn-primary" type="button">Download Excel</button>
             <button id="kw-csv" class="btn btn-ghost" type="button">CSV</button>
           </div>
         </div>
+        <p id="kw-claude-msg" class="notice" hidden role="status"></p>
         <div id="kw-stats" class="stat-row"></div>
       </section>
 
@@ -733,7 +754,7 @@
           <h3 id="cal-title"></h3>
           <div id="cal-filters" class="chips"></div>
         </div>
-        <p class="card-sub muted">Drag a card to another day to reschedule. Click a card for the full brief.
+        <p class="card-sub muted">Drag a card to another day to reschedule (saved for the team). Click a card to set its status and owner, or see the full brief.
           Popularity is Google's autocomplete rank, not search volume.</p>
         <div id="cal-region" class="cal-region"></div>
         <div id="cal-blogs" class="cal-blogs" hidden>
@@ -749,7 +770,7 @@
           <div><b>Scripts &amp; creatives</b> <span class="muted small">(reels, posts, videos, ads: script, headline, copy, slides, image prompt)</span>
             <span id="cal-brief-progress" class="muted small" aria-live="polite"></span></div>
           <div class="ex-actions">
-            <button id="cal-brief-all" class="btn btn-primary btn-sm" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN">Write all scripts &amp; creatives</button>
+            <button id="cal-brief-all" class="btn btn-primary btn-sm" type="button" data-perm-disable="CAMPAIGNS_CALENDAR_RUN">Write all scripts &amp; creatives</button>
             <button id="cal-brief-stop" class="btn btn-ghost btn-sm" type="button" hidden>Stop</button>
             <button id="cal-brief-md" class="btn btn-ghost btn-sm" type="button" disabled>Download all (.md)</button>
           </div>
@@ -793,7 +814,7 @@
         <div id="item-body"></div>
         <div id="item-script" class="script-out" aria-live="polite"></div>
         <div class="step-actions">
-          <button id="item-gen" class="btn btn-ghost btn-gen" type="button" title="What the video / blog / post must achieve and contain">Generate brief</button>
+          <button id="item-gen" class="btn btn-ghost btn-gen" type="button" data-perm-disable="CAMPAIGNS_CALENDAR_RUN" title="What the video / blog / post must achieve and contain (paid Claude API request)">Generate brief</button>
           <button id="item-blog" class="btn btn-ghost" type="button" data-perm-disable="CAMPAIGNS_PLANNER_RUN" hidden>Write full blog</button>
           <button id="item-copy" class="btn btn-ghost" type="button">Copy brief</button>
           <button id="item-scan" class="btn btn-ghost" type="button">Market-scan this keyword</button>
@@ -865,7 +886,7 @@
       <div class="step-actions">
         <button id="bp-run" class="btn btn-primary" type="submit" data-perm-disable="CAMPAIGNS_BLOGS_RUN">Research and plan</button>
       </div>
-      <p id="bp-progress" class="progress" hidden><span class="spinner" aria-hidden="true"></span><span>Researching the market, searches, Trends and social listening, then planning every day across the funnel and checking for repeats… usually 3–6 minutes.</span></p>
+      <p id="bp-progress" class="progress" hidden aria-live="polite"><span class="spinner" aria-hidden="true"></span><span>Researching the market, searches, Trends and social listening, then planning every day across the funnel and checking for repeats… usually 3–6 minutes. <span id="bp-elapsed"></span></span> <button id="bp-cancel" class="btn btn-ghost" type="button">Cancel</button></p>
       <p id="bp-msg" class="notice" hidden></p>
     </form>
 

@@ -293,6 +293,9 @@ class ReplyQueue:
                                  f"(REPLY_DAILY_LIMIT={cfg.reply_daily_limit}). This protects the account "
                                  "from being flagged as spam.")
             item["status"] = "posting"  # blocks a second click while the request is out
+            # On disk before the request goes out: after a crash the item reloads as "failed - check the thread",
+            # never as "approved", so it can't be posted a second time by accident.
+            self._log(item, "posting", by=by, detail=target.platform)
             text = item["reply"]
         try:
             url = await publish(cfg, target, text, transport=transport)

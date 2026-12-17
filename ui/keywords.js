@@ -3,7 +3,7 @@
 
 import { $, describeError, download, dummyMode, el, pkey, slug, toCsv } from "./common.js";
 import { articleView, downloadArticles, requestBlog } from "./blogs.js";
-import { can } from "./auth.js";
+import { can, currentProject } from "./auth.js";
 import { confirmDialog } from "./dialog.js";
 
 const CHANNELS = [
@@ -79,6 +79,8 @@ export function initKeywords({ onScan }) {
   $("kw-copy").addEventListener("click", copyKeywords);
   $("kw-xlsx").addEventListener("click", exportExcel);
   $("kw-csv").addEventListener("click", exportCsv);
+  $("kw-claude").addEventListener("click", fillWithClaude);
+  $("kw-saved-refresh").addEventListener("click", () => loadSavedCalendars());
   $("item-copy").addEventListener("click", copyBrief);
   $("item-gen").addEventListener("click", generateBrief);
   $("item-blog").addEventListener("click", () => st.openItem && writeItemBlog(st.openItem, Boolean(st.openItem.blogArticle)));
@@ -94,6 +96,156 @@ export function initKeywords({ onScan }) {
     $("item-dialog").close();
     if (st.openItem) st.onScan(st.openItem.keyword);
   });
+  for (const id of ["kw-mix-tofu", "kw-mix-mofu", "kw-mix-bofu"]) {
+    if (prefs.mix && prefs.mix[id] != null) $(id).value = prefs.mix[id];
+  }
+  void loadSavedCalendars();
+}
+
+// ---------------------------------------------------------------- saved calendars (server)
+
+const CAL_STATUSES = ["Not started", "Scripted", "Shot / Written", "Edited", "NMC & medical approved", "Published"];
+
+function savedMsg(message, isError = false) {
+  $("kw-saved-msg").hidden = !message;
+  $("kw-saved-msg").textContent = message || "";
+  $("kw-saved-msg").classList.toggle("error", isError);
+}
+
+async function jsonOrThrow(res) {
+  const data = res.status === 204 ? {} : await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(describeError(data.detail) || `Server error ${res.status}`);
+  return data;
+}
+
+/** The project's saved calendars, newest first (refreshed after every build and on demand). */
+export async function loadSavedCalendars() {
+  let items;
+  try {
+    items = (await jsonOrThrow(await fetch("/api/calendars"))).items || [];
+    savedMsg("");
+  } catch (err) {
+    $("kw-saved").hidden = false;
+    savedMsg(`Couldn't load saved calendars: ${err.message}`, true);
+    return;
+  }
+  $("kw-saved").hidden = !items.length;
+  $("kw-saved-count").textContent = items.length ? `(${items.length})` : "";
+  const canEdit = can("CAMPAIGNS_CALENDAR_RUN");
+  $("kw-saved-rows").replaceChildren(...items.map((c) => el("tr", { class: st.data?.calendarId === c.id ? "is-open" : "" },
+    el("td", { class: "kw-cell" }, el("a", { href: "#keywords", onclick: (e) => { e.preventDefault(); openSavedCalendar(c.id); } },
+      c.seed || "(no keyword)")),
+    el("td", {}, c.month ? monthName(c.month) : ""),
+    el("td", {}, c.region || "All India"),
+    el("td", {}, `${c.funnel?.TOFU ?? 0} / ${c.funnel?.MOFU ?? 0} / ${c.funnel?.BOFU ?? 0}`),
+    el("td", {}, `${c.written ?? 0} of ${c.total_posts ?? 0}`),
+    el("td", { class: "muted" }, c.by || ""),
+    el("td", { class: "row-actions" },
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openSavedCalendar(c.id) }, "Open"),
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => downloadCalendarXlsx(c.id, c.seed, c.month) }, "Excel"),
+      canEdit ? el("button", { type: "button", class: "btn btn-ghost btn-sm", "aria-label": `Delete the ${c.seed} calendar for ${c.month}`,
+        onclick: () => deleteCalendar(c) }, "Delete") : ""))));
+}
+
+async function deleteCalendar(c) {
+  if (!(await confirmDialog({ title: `Delete the “${c.seed}” calendar for ${c.month ? monthName(c.month) : ""}?`,
+    message: "Its posts, scripts and statuses are removed for everyone in this project. The keyword research it used is kept.",
+    confirmText: "Delete", danger: true }))) return;
+  try {
+    await jsonOrThrow(await fetch(`/api/calendars/${c.id}`, { method: "DELETE" }));
+    if (st.data?.calendarId === c.id) { st.data = null; $("kw-report").hidden = true; $("kw-empty").hidden = false; }
+    await loadSavedCalendars();
+  } catch (err) {
+    savedMsg(err.message, true);
+  }
+}
+
+/** A saved calendar as the page's data (research summary + keywords + the plan with every saved edit). */
+function fromSaved(cal) {
+  const research = cal.research || {};
+  const google = (cal.keywords || []).filter((k) => k.source !== "youtube");
+  const yt = (cal.keywords || []).filter((k) => k.source === "youtube");
+  for (const item of cal.plan.items) {
+    if (item.blog_article && !item.blogArticle) item.blogArticle = item.blog_article;
+  }
+  return {
+    calendarId: cal.id,
+    research: { keyword: research.keyword || cal.seed, region: research.region ?? cal.region, country: research.country || cal.country,
+      total_keywords: research.total_keywords ?? google.length, counts: research.counts || {}, intents: research.intents || {},
+      requests: research.requests || { failed: 0 }, people_also_ask: research.people_also_ask || [], keywords: google,
+      clusters: cal.clusters || [] },
+    youtube: yt.length ? { keywords: yt, total_keywords: cal.youtube_total || yt.length } : null,
+    plan: cal.plan,
+  };
+}
+
+async function openSavedCalendar(id, { quiet = false } = {}) {
+  try {
+    const cal = await jsonOrThrow(await fetch(`/api/calendars/${id}`));
+    st.data = fromSaved(cal);
+    st.hiddenChannels.clear();
+    st.kwFilter = { text: "", group: "all", intent: "all", topic: null };
+    renderReport();
+    void loadSavedCalendars();
+    if (!quiet) $("kw-report").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    savedMsg(`Couldn't open this calendar: ${err.message}`, true);
+  }
+}
+
+/** Save one post's change for the team. UI-only fields (busy flags) stay on the card. */
+async function saveItem(item, changes) {
+  if (!st.data?.calendarId || item.id == null) return;
+  try {
+    const res = await fetch(`/api/calendars/${st.data.calendarId}/items/${encodeURIComponent(item.id)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) });
+    const data = await jsonOrThrow(res);
+    for (const key of ["date", "title", "status", "owner", "updated_by", "updated_at"]) {
+      if (data.item?.[key] !== undefined) item[key] = data.item[key];
+    }
+    item.saveError = "";
+  } catch (err) {
+    item.saveError = err.message;
+    notice(`Not saved: ${err.message}`);
+  }
+}
+
+async function downloadCalendarXlsx(id, seed, month) {
+  try {
+    const res = await fetch(`/api/calendars/${id}/xlsx`);
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const blob = await res.blob();
+    download(`content-calendar-${slug(seed || "plan")}-${month}.xlsx`, blob.type, blob);
+  } catch (err) {
+    savedMsg(err.message, true);
+  }
+}
+
+function fillWithClaude() {
+  const id = st.data?.calendarId;
+  const box = $("kw-claude-msg");
+  if (!id) { box.hidden = false; box.textContent = "Build or open a saved calendar first."; return; }
+  const project = currentProject();
+  const prompt = `In SEO Connect, open calendar ${id} in project "${project?.name || project?.id || ""}" with get_calendar. `
+    + "Write every post that isn't written yet, following the guide it returns (brand, clinic facts, NMC rules, "
+    + "format and funnel instructions), and save them with save_calendar_posts, 20 at a time, until to_write is 0. "
+    + "Then give me the Excel link.";
+  const pre = el("pre", { class: "brief-card kw-claude-prompt" }, prompt);
+  box.hidden = false;
+  box.classList.remove("error");
+  box.replaceChildren(
+    el("strong", {}, "Free with your Claude plan: "),
+    "paste this into Claude (claude.ai, Claude Desktop or Claude Code) with SEO Connect connected under My account → Claude access. ",
+    "Claude writes every post here, then click Refresh to see them.",
+    pre,
+    el("div", { class: "ex-actions" },
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: (e) => copyText(prompt, e.currentTarget) }, "Copy prompt"),
+      el("button", { type: "button", class: "btn btn-ghost btn-sm", onclick: () => openSavedCalendar(id, { quiet: true }) }, "Refresh")));
+}
+
+function readMix() {
+  const n = (id) => Math.max(0, Math.min(100, Number($(id).value) || 0));
+  return { TOFU: n("kw-mix-tofu"), MOFU: n("kw-mix-mofu"), BOFU: n("kw-mix-bofu") };
 }
 
 /** Open the planner at step 2 with a keyword chosen elsewhere (e.g. the keyword explorer). */
@@ -157,6 +309,7 @@ function savePrefs() {
   try {
     localStorage.setItem(pkey(PREFS_KEY), JSON.stringify({
       country: $("kw-country").value, language: $("kw-language").value, cadence: readCadence(),
+      mix: Object.fromEntries(["kw-mix-tofu", "kw-mix-mofu", "kw-mix-bofu"].map((id) => [id, $(id).value])),
     }));
   } catch { /* storage unavailable */ }
 }
@@ -253,8 +406,12 @@ async function runPlan() {
   const body = {
     keyword, region, cadence,
     country: $("kw-country").value, language: $("kw-language").value,
-    month: $("kw-month").value, include_serp: $("kw-serp").checked,
+    month: $("kw-month").value, include_serp: $("kw-serp").checked, funnel_mix: readMix(),
   };
+  if (!(body.funnel_mix.TOFU + body.funnel_mix.MOFU + body.funnel_mix.BOFU)) {
+    notice("Give at least one funnel stage a percentage.");
+    return;
+  }
   if (!/^20\d\d-\d\d$/.test(body.month)) {
     notice("Pick a month.");
     return;
@@ -270,8 +427,9 @@ async function runPlan() {
       throw new Error(describeError(err.detail) || `Server error ${res.status}`);
     }
     const data = await res.json();
-    data.plan.items.forEach((item, i) => { item.id = i; });
+    data.calendarId = data.calendar_id; // saved for the project: posts keep the server's ids (p001...)
     st.data = data;
+    void loadSavedCalendars();
     saveStudioKeywords(data.research);
     st.hiddenChannels.clear();
     st.kwFilter = { text: "", group: "all", intent: "all", topic: null };
@@ -469,7 +627,7 @@ function renderCalendar() {
     cell.addEventListener("drop", (e) => {
       e.preventDefault();
       cell.classList.remove("drop");
-      moveItem(Number(e.dataTransfer.getData("text/plain")), date);
+      moveItem(e.dataTransfer.getData("text/plain"), date);
     });
     grid.append(cell);
   }
@@ -522,6 +680,9 @@ function calendarCard(item) {
 
 function cardBadges(item) {
   const badges = [funnelBadge(item)];
+  if (item.status && item.status !== "Not started") badges.push(el("span", {
+    class: `badge b-status s-${slug(item.status)}`, title: "Status" }, item.status));
+  if (item.owner) badges.push(el("span", { class: "badge b-owner", title: "Owner" }, item.owner));
   if (item.kind === "event") badges.push(el("span", { class: `badge b-${item.event.kind}` },
     item.event.kind === "health" ? "Health day" : "Festival"));
   if (item.local) badges.push(el("span", { class: "badge b-local" }, "Local"));
@@ -532,11 +693,13 @@ function cardBadges(item) {
 }
 
 function moveItem(id, date) {
-  const item = st.data.plan.items.find((it) => it.id === id);
+  const item = st.data.plan.items.find((it) => String(it.id) === String(id));
   if (!item || item.date === date) return;
+  if (!can("CAMPAIGNS_CALENDAR_RUN")) { notice("You can view this calendar but not reschedule it."); return; }
   item.date = date;
   st.data.plan.items.sort((a, b) => a.date.localeCompare(b.date));
   renderCalendar();
+  void saveItem(item, { date });
 }
 
 function openItem(item) {
@@ -545,14 +708,25 @@ function openItem(item) {
   const [y, m] = st.data.plan.month.split("-").map(Number);
   const dateInput = el("input", {
     type: "date", value: item.date, min: iso(y, m, 1), max: iso(y, m, new Date(y, m, 0).getDate()),
-    "aria-label": "Move to date",
+    "aria-label": "Move to date", disabled: !can("CAMPAIGNS_CALENDAR_RUN"),
     onchange: (e) => { if (e.target.value) moveItem(item.id, e.target.value); },
   });
   const row = (label, value) => [el("dt", {}, label), el("dd", {}, value)];
+  const editable = can("CAMPAIGNS_CALENDAR_RUN") && Boolean(st.data.calendarId);
+  const statusSel = el("select", { id: "item-status", disabled: !editable,
+    onchange: (e) => { item.status = e.target.value; renderCalendar(); void saveItem(item, { status: item.status }); } },
+    ...CAL_STATUSES.map((s) => el("option", { value: s, selected: (item.status || "Not started") === s }, s)));
+  const ownerIn = el("input", { id: "item-owner", type: "text", maxlength: 80, value: item.owner || "", disabled: !editable,
+    placeholder: "Who makes this post", onchange: (e) => { item.owner = e.target.value.trim(); renderCalendar();
+      void saveItem(item, { owner: item.owner }); } });
   $("item-body").replaceChildren(
     el("p", { class: "dialog-eyebrow" }, el("span", { class: `sw-ch ch-${item.channel}`, "aria-hidden": "true" }),
        `${c.label} · ${item.format}`),
     el("h3", {}, item.title),
+    el("div", { class: "item-meta" },
+      el("label", { for: "item-status" }, "Status", statusSel),
+      el("label", { for: "item-owner" }, "Owner", ownerIn),
+      item.updated_by ? el("span", { class: "muted small" }, `Last change: ${item.updated_by}`) : ""),
     el("dl", { class: "brief" },
       row("Date", dateInput),
       row("Target keyword", item.keyword),
@@ -572,7 +746,7 @@ function openItem(item) {
   blogBtn.disabled = Boolean(item.blogBusy) || !can("CAMPAIGNS_PLANNER_RUN");
   blogBtn.textContent = item.blogBusy ? "Writing blog\u2026" : item.blogArticle ? "Rewrite blog" : "Write full blog";
   const gen = $("item-gen");
-  gen.disabled = false;
+  gen.disabled = !can("CAMPAIGNS_CALENDAR_RUN");
   if (item.blogArticle) {
     $("item-script").replaceChildren(...articleView(item.blogArticle));
     $("item-dialog").classList.add("wide");
@@ -617,6 +791,7 @@ async function writeItemBlog(item, refresh = false, signal = undefined) {
   renderCalendar();
   try {
     item.blogArticle = await requestBlog(blogSlot(item), blogContext(), signal, refresh);
+    void saveItem(item, { blog_article: item.blogArticle }); // a paid article is kept with the calendar
   } catch (err) {
     if (err.name !== "AbortError") item.blogError = err.message;
   }
@@ -625,7 +800,7 @@ async function writeItemBlog(item, refresh = false, signal = undefined) {
   if (st.openItem === item && $("item-dialog").open) {
     if (item.blogArticle) $("item-script").replaceChildren(...articleView(item.blogArticle, () => writeItemBlog(item, true)));
     else if (item.blogError) $("item-script").replaceChildren(el("p", { class: "nmc-warn" }, `Couldn't write this blog: ${item.blogError}`));
-    $("item-blog").disabled = false;
+    $("item-blog").disabled = !can("CAMPAIGNS_PLANNER_RUN");
     $("item-blog").textContent = item.blogArticle ? "Rewrite blog" : "Write full blog";
   }
 }
@@ -689,7 +864,7 @@ function calendarBriefsBar() {
     failed ? `${failed} failed` : ""].filter(Boolean).join(" \u00b7 ");
   const running = Boolean(st.briefRun);
   $("cal-brief-all").hidden = running;
-  $("cal-brief-all").disabled = done === items.length || !can("CAMPAIGNS_PLANNER_RUN");
+  $("cal-brief-all").disabled = done === items.length || !can("CAMPAIGNS_CALENDAR_RUN");
   $("cal-brief-all").textContent = done === items.length ? "All scripts written" : done ? "Write the rest" : "Write all scripts & creatives";
   $("cal-brief-stop").hidden = !running;
   $("cal-brief-md").disabled = !done;
@@ -699,7 +874,7 @@ async function writeAllBriefs() {
   if (st.briefRun) return;
   const items = calendarBriefItems().filter((i) => !i.brief && !i.briefBusy);
   if (items.length > 10 && !(await confirmDialog({ title: `Write ${items.length} scripts and creatives?`,
-    message: "Each card makes two paid Claude API requests (the brief, then the draft script), about 20\u201360 seconds per card, three cards at a time. You can stop at any point.",
+    message: "Each card makes two paid Claude API requests (the brief, then the draft script), about 20\u201360 seconds per card, three cards at a time. You can stop at any point. Free alternative: “Fill with Claude (free)” at the top writes every post with your own Claude plan.",
     confirmText: "Write them" }))) return;
   const ctrl = new AbortController();
   st.briefRun = ctrl;
@@ -711,6 +886,7 @@ async function writeAllBriefs() {
       renderCalendar();
       try {
         item.brief = await requestBrief(item, ctrl.signal);
+        await saveItem(item, { brief: item.brief }); // paid once, kept for the team
       } catch (err) {
         if (err.name !== "AbortError") item.briefError = err.message;
       }
@@ -771,6 +947,7 @@ async function generateBrief() {
     const result = await requestBrief(item, ctrl.signal);
     item.brief = result;
     item.briefError = "";
+    void saveItem(item, { brief: result }); // paid once, kept for the team
     calendarBriefsBar();
     if (st.openItem === item) {
       renderBrief(result);
@@ -786,56 +963,81 @@ async function generateBrief() {
   }
 }
 
+/**
+ * A brief with every field present. Briefs from the app's generator have them all; posts written by Claude over
+ * MCP (save_calendar_posts) carry only hook, script / outline / slides, copy and compliance.
+ */
+function normBrief(raw) {
+  const c = raw || {};
+  const v = c.visual_direction || {};
+  const comp = c.compliance || {};
+  return {
+    ...c, title: c.title || "", objective: c.objective || "", audience: c.audience || "", regional_angle: c.regional_angle || "",
+    language_plan: c.language_plan || "", content_class: c.content_class || "A",
+    hook_options: c.hook_options || [], key_messages: c.key_messages || [], questions_to_answer: c.questions_to_answer || [],
+    outline: (c.outline || []).map((o) => ({ part: o.part || "", purpose: o.purpose || "", points: o.points || [], approx_length: o.approx_length || "" })),
+    must_include: c.must_include || [], avoid: c.avoid || [], hashtags: c.hashtags || [], caption_direction: c.caption_direction || "",
+    allowed_cta: c.allowed_cta || "", sources_to_cite: c.sources_to_cite || [], kpis: c.kpis || [],
+    visual_direction: { canvas: v.canvas || "", look_and_feel: v.look_and_feel || "", motifs: v.motifs || [], exclusions: v.exclusions || [],
+      ai_mark: v.ai_mark || "", alt_text: v.alt_text || "" },
+    compliance: { verdict: comp.verdict || "AMBER", notes: comp.notes || "", checklist: comp.checklist || [],
+      human_approval: comp.human_approval || [] },
+  };
+}
+
 function renderBrief(result) {
-  const c = result.content;
+  const c = normBrief(result.content);
+  const autoCheck = result.auto_check || [];
   const sec = (heading, ...body) => el("section", { class: "script-sec" }, el("h4", {}, heading), ...body);
   const bullets = (items) => el("ul", {}, ...items.map((x) => el("li", {}, x)));
+  const opt = (cond, node) => (cond ? node : "");
   const v = c.visual_direction;
   const verdictClass = c.compliance.verdict === "GREEN" ? "v-green" : "v-amber";
   $("item-script").replaceChildren(
     el("div", { class: `verdict ${verdictClass}` },
       el("strong", {}, `NMC check: ${c.compliance.verdict}`), ` · Class ${c.content_class}`,
       c.compliance.notes ? el("p", {}, c.compliance.notes) : ""),
-    result.auto_check.length ? el("div", { class: "nmc-warn" },
+    autoCheck.length ? el("div", { class: "nmc-warn" },
       el("strong", {}, "The automatic claim check found wording to fix:"),
-      el("ul", {}, ...result.auto_check.map((h) => el("li", {}, `"${h.match}": ${h.issue} (Cl. ${h.clause}). "${h.context}"`)))) : "",
+      el("ul", {}, ...autoCheck.map((h) => el("li", {}, `"${h.match}": ${h.issue} (Cl. ${h.clause}). "${h.context}"`)))) : "",
     el("div", { class: "script-actions" },
       el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(briefMarkdown(c), e.currentTarget) }, "Copy brief"),
       el("button", { type: "button", class: "btn btn-ghost", onclick: () => download(
         `${slug(`${st.openItem.date}-${st.openItem.channel}-${c.title}`)}-brief.md`, "text/markdown", briefMarkdown(c)) },
         "Download .md"),
       (c.script || []).length ? el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(scriptMarkdown(c, "##").join("\n"), e.currentTarget) }, "Copy script") : ""),
-    sec("Goal", el("p", {}, el("strong", {}, c.title)), el("p", {}, c.objective),
-      el("p", {}, el("strong", {}, "Audience: "), c.audience),
-      el("p", {}, el("strong", {}, "Regional angle: "), c.regional_angle),
-      el("p", {}, el("strong", {}, "Language: "), c.language_plan)),
-    sec("Hook options", el("ol", {}, ...c.hook_options.map((h) => el("li", {}, h.english,
-      h.regional ? el("div", { class: "muted" }, `${h.regional} (${h.back_translation})`) : "")))),
-    el("div", { class: "two-col" },
-      sec("Key messages", bullets(c.key_messages)),
-      sec("Questions to answer", bullets(c.questions_to_answer))),
-    sec("Outline", el("div", { class: "table-wrap" }, el("table", { class: "script-table" },
+    sec("Goal", el("p", {}, el("strong", {}, c.title)), opt(c.objective, el("p", {}, c.objective)),
+      opt(c.audience, el("p", {}, el("strong", {}, "Audience: "), c.audience)),
+      opt(c.regional_angle, el("p", {}, el("strong", {}, "Regional angle: "), c.regional_angle)),
+      opt(c.language_plan, el("p", {}, el("strong", {}, "Language: "), c.language_plan))),
+    opt(c.hook_options.length, sec(c.hook_options.length > 1 ? "Hook options" : "Hook", el("ol", {}, ...c.hook_options.map((h) => el("li", {}, h.english,
+      h.regional ? el("div", { class: "muted" }, `${h.regional} (${h.back_translation})`) : ""))))),
+    opt(c.key_messages.length || c.questions_to_answer.length, el("div", { class: "two-col" },
+      opt(c.key_messages.length, sec("Key messages", bullets(c.key_messages))),
+      opt(c.questions_to_answer.length, sec("Questions to answer", bullets(c.questions_to_answer))))),
+    opt(c.outline.length, sec("Outline", el("div", { class: "table-wrap" }, el("table", { class: "script-table" },
       el("thead", {}, el("tr", {}, ...["Part", "Purpose", "Points", "Length"].map((h) => el("th", {}, h)))),
       el("tbody", {}, ...c.outline.map((o) => el("tr", {},
-        el("td", {}, o.part), el("td", {}, o.purpose), el("td", {}, o.points.join(" · ")), el("td", { class: "nowrap" }, o.approx_length))))))),
-    el("div", { class: "two-col" },
-      sec("Must include", bullets(c.must_include)),
-      sec("Avoid (NMC)", bullets(c.avoid))),
-    sec("Visual direction", el("div", { class: "brief-card" },
-      el("p", {}, el("strong", {}, v.canvas), ` · ${v.look_and_feel}`),
-      el("p", {}, `Motifs: ${v.motifs.join(", ")}`), el("p", {}, `Avoid: ${v.exclusions.join(", ")}`),
-      el("p", {}, `AI mark (if AI-made): ${v.ai_mark}`), el("p", {}, `Alt text: ${v.alt_text}`))),
-    sec("Caption and CTA", el("p", {}, c.caption_direction), el("p", { class: "muted" }, c.hashtags.join(" ")),
-      el("p", {}, el("strong", {}, "Allowed CTA: "), c.allowed_cta)),
+        el("td", {}, o.part), el("td", {}, o.purpose), el("td", {}, o.points.join(" · ")), el("td", { class: "nowrap" }, o.approx_length)))))))),
+    opt(c.must_include.length || c.avoid.length, el("div", { class: "two-col" },
+      opt(c.must_include.length, sec("Must include", bullets(c.must_include))),
+      opt(c.avoid.length, sec("Avoid (NMC)", bullets(c.avoid))))),
+    opt(v.canvas || v.look_and_feel || v.motifs.length, sec(v.canvas ? "Visual direction" : "Production notes", el("div", { class: "brief-card" },
+      el("p", {}, opt(v.canvas, el("strong", {}, v.canvas)), v.canvas && v.look_and_feel ? " · " : "", v.look_and_feel),
+      opt(v.motifs.length, el("p", {}, `Motifs: ${v.motifs.join(", ")}`)), opt(v.exclusions.length, el("p", {}, `Avoid: ${v.exclusions.join(", ")}`)),
+      opt(v.ai_mark, el("p", {}, `AI mark (if AI-made): ${v.ai_mark}`)), opt(v.alt_text, el("p", {}, `Alt text: ${v.alt_text}`))))),
+    opt(c.caption_direction || c.hashtags.length || c.allowed_cta, sec("Caption and CTA", opt(c.caption_direction, el("p", {}, c.caption_direction)),
+      el("p", { class: "muted" }, c.hashtags.join(" ")),
+      opt(c.allowed_cta, el("p", {}, el("strong", {}, "Allowed CTA: "), c.allowed_cta)))),
     scriptSection(c, sec),
     creativeSection(c, sec),
     el("div", { class: "two-col" },
       c.sources_to_cite.length ? sec("Sources to cite", bullets(c.sources_to_cite)) : "",
       c.kpis.length ? sec("KPIs", bullets(c.kpis)) : ""),
-    sec("Compliance checklist", el("ul", { class: "checklist" }, ...c.compliance.checklist.map((x) =>
-      el("li", { class: `ck-${x.status.replace("/", "").toLowerCase()}` }, `${x.status} · ${x.check} (Cl. ${x.clause})`)))),
+    opt(c.compliance.checklist.length, sec("Compliance checklist", el("ul", { class: "checklist" }, ...c.compliance.checklist.map((x) =>
+      el("li", { class: `ck-${x.status.replace("/", "").toLowerCase()}` }, `${x.status} · ${x.check} (Cl. ${x.clause})`))))),
     c.compliance.human_approval.length ? sec("Before publishing (human sign-off)", bullets(c.compliance.human_approval)) : "",
-    el("p", { class: "muted small" }, `Planned by ${result.model}. AI-assisted: verify facts and placeholders, and get compliance sign-off. Not legal advice or NMC approval.`));
+    el("p", { class: "muted small" }, `Planned by ${result.model || "Claude"}. AI-assisted: verify facts and placeholders, and get compliance sign-off. Not legal advice or NMC approval.`));
 }
 
 function scriptSection(c, sec) {
@@ -855,14 +1057,15 @@ function creativeSection(c, sec) {
   return sec("Creative copy (draft)",
     el("p", {}, el("strong", {}, cr.headline)),
     el("p", { style: "white-space:pre-wrap" }, cr.body_copy),
-    el("p", {}, el("strong", {}, "CTA: "), cr.cta_line),
+    cr.cta_line ? el("p", {}, el("strong", {}, "CTA: "), cr.cta_line) : "",
     (cr.slides || []).length ? el("ol", {}, ...cr.slides.map((s) => el("li", {}, el("strong", {}, `${s.slide}: ${s.headline}. `), s.text))) : "",
-    el("p", {}, el("strong", {}, "Image prompt")),
-    el("pre", { class: "brief-card", style: "white-space:pre-wrap;user-select:all" }, cr.image_prompt),
-    el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(cr.image_prompt, e.currentTarget) }, "Copy image prompt"));
+    cr.image_prompt ? [el("p", {}, el("strong", {}, "Image prompt")),
+      el("pre", { class: "brief-card", style: "white-space:pre-wrap;user-select:all" }, cr.image_prompt),
+      el("button", { type: "button", class: "btn btn-ghost", onclick: (e) => copyText(cr.image_prompt, e.currentTarget) }, "Copy image prompt")] : "");
 }
 
-function briefMarkdown(c, it = st.openItem) {
+function briefMarkdown(raw, it = st.openItem) {
+  const c = normBrief(raw);
   const v = c.visual_direction;
   const list = (items) => items.map((x) => `- ${x}`);
   return [`# Brief: ${c.title}`, "",
@@ -1099,6 +1302,13 @@ async function exportExcel() {
   button.disabled = true;
   try {
     const { plan, research } = st.data;
+    if (st.data.calendarId) {
+      const res = await fetch(`/api/calendars/${st.data.calendarId}/xlsx`);
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      download(`content-calendar-${slug(research.keyword)}-${plan.month}.xlsx`, blob.type, blob);
+      return;
+    }
     const res = await fetch("/api/plan/xlsx", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plan, keywords: allKeywords(), clusters: research.clusters }),
@@ -1116,6 +1326,7 @@ async function exportExcel() {
 function exportCsv() {
   const { plan, research } = st.data;
   const rows = plan.items.map((it) => ({ ...it, funnel_stage: funnelStage(it.funnel).code, hashtags: (it.hashtags || []).join(" ") }));
-  download(`content-plan-${slug(research.keyword)}-${plan.month}.csv`, "text/csv;charset=utf-8",
-    toCsv(rows, ["date", "channel_label", "format", "title", "keyword", "topic", "intent", "funnel", "funnel_stage", "popularity", "hashtags"]));
+  download(`content-calendar-${slug(research.keyword)}-${plan.month}.csv`, "text/csv;charset=utf-8",
+    toCsv(rows, ["date", "channel_label", "format", "title", "keyword", "topic", "intent", "funnel", "funnel_stage", "popularity", "hashtags",
+      "status", "owner"]));
 }

@@ -181,7 +181,8 @@ class ProjectStore:
             if project.get("default"):
                 raise ProjectError("The default project can't be deleted.")
             if items_inside:
-                raise ProjectError(f"This project still has {items_inside} saved item(s) (searches, replies or audits). "
+                raise ProjectError(f"This project still has {items_inside} saved item(s) (searches, calendars, campaigns, blog plans, "
+                                   "social listening runs, replies or audits). "
                                    "Delete them first.")
             del self._items[project_id]
             self._write()

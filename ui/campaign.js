@@ -1,6 +1,6 @@
 // Indira campaigns > Campaign planner: territory + channel + month -> regional research -> calendar with briefs.
 
-import { $, describeError, download, dummyMode, el, link, pkey, slug, toCsv } from "./common.js";
+import { $, describeError, download, dummyMode, el, link, pkey, runJob, slug, toCsv } from "./common.js";
 import { studioKeywords } from "./keywords.js";
 import { can, projectHints } from "./auth.js";
 import { confirmDialog } from "./dialog.js";
@@ -255,7 +255,10 @@ async function openSaved(id) {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(describeError(data.detail) || `Server error ${res.status}`);
     st.result = data;
-    if (data.regional?.brief) { st.regional = data.regional; renderRegional(data.regional); }
+    // never keep the previous campaign's research (it would leak into this one's exports)
+    st.regional = data.regional?.brief ? data.regional : null;
+    if (st.regional) renderRegional(st.regional);
+    else $("cp-regional").hidden = true;
     renderCampaign(data, { fresh: false });
     $("cp-result").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (err) {
@@ -298,11 +301,8 @@ function note(text) {
 }
 
 async function post(url, body) {
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
-                                 body: JSON.stringify(body), signal: st.ctrl.signal });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(describeError(data.detail) || `Server error ${res.status}`);
-  return data;
+  // a background job on the server: Cancel stops the paid research there too, and nothing is saved
+  return runJob(url, body, { signal: st.ctrl.signal });
 }
 
 async function run() {
@@ -419,7 +419,7 @@ function renderCampaign(r, { fresh = true } = {}) {
       el("div", { class: "bp-funnel-head" },
         el("h3", {}, STAGE_GOALS[f].label, el("span", { class: "bp-count" }, mine.length)),
         el("p", { class: "muted small" }, STAGE_GOALS[f].goal)),
-      mine.length ? el("div", { class: "slots bp-slots" }, ...mine.map((it) => slotCard(it, shown++, r.channel === "blog")))
+      mine.length ? el("div", { class: "slots bp-slots" }, ...mine.map((it) => slotCard(it, shown++, r.channel === "blog", p.items.indexOf(it))))
         : el("p", { class: "muted small bp-none" }, "No slots in this stage."));
   }));
   st.stage = "all";
@@ -471,7 +471,7 @@ function builtFromLine(b) {
   return el("p", { class: "muted small" }, el("strong", {}, "Built from: "), text || "no keyword, trend or social data (greeting or unsupported slot)");
 }
 
-function slotCard(it, i, isBlog = false) {
+function slotCard(it, i, isBlog = false, planIndex = i) {
   const d = it.deliverable;
   const list = (title, items) => items?.length ? [el("h5", {}, title), el("ul", {}, ...items.map((x) => el("li", {}, x)))] : [];
   return el("details", { class: "slot", open: i < 2, "data-funnel": it.funnel || "" },
@@ -497,7 +497,7 @@ function slotCard(it, i, isBlog = false) {
       el("div", { class: "two-col" },
         el("div", {}, ...list("Evidence from research", d.evidence)),
         el("div", {}, ...list("KPIs", d.kpis))),
-      isBlog ? blogBox(i) : ""));
+      isBlog ? blogBox(planIndex) : ""));
 }
 
 // ---------------------------------------------------------------- export

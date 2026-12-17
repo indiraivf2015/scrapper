@@ -134,17 +134,21 @@ async function loadReport(refresh = false) {
   for (const tab of document.querySelectorAll("#ga-periods [data-days]")) {
     tab.setAttribute("aria-selected", String(Number(tab.dataset.days) === ga.days));
   }
-  if (!ga.account?.property_id || ga.loading) return;
+  if (!ga.account?.property_id) return;
+  if (ga.loading) { ga.again = true; return; } // a period picked mid-load is read as soon as this one finishes
   ga.loading = true;
+  ga.again = false;
+  const days = ga.days;
   $("ga-report").replaceChildren(el("section", { class: "card" }, el("p", { class: "muted" }, "Reading Google Analytics…")));
   try {
-    ga.report = await api(`/api/analytics/report?days=${ga.days}${refresh ? "&refresh=true" : ""}`);
-    renderReport();
+    const report = await api(`/api/analytics/report?days=${days}${refresh ? "&refresh=true" : ""}`);
+    if (days === ga.days) { ga.report = report; renderReport(); }
   } catch (err) {
     $("ga-report").replaceChildren();
     notice(err.message, true);
   } finally {
     ga.loading = false;
+    if (ga.again || days !== ga.days) void loadReport();
   }
 }
 

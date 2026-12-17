@@ -71,9 +71,13 @@ function setSource(source) {
 }
 
 function notice(message) {
-  $("ex-notice").hidden = !message;
-  $("ex-notice").textContent = message || "";
-  $("ex-notice").classList.toggle("error", Boolean(message));
+  // the report page has its own notice: the home one is hidden while a report is open
+  for (const id of ["ex-notice", "ex-report-notice"]) {
+    const show = Boolean(message) && (id === "ex-notice") === !$("ex-home").hidden;
+    $(id).hidden = !show;
+    $(id).textContent = show ? message : "";
+    $(id).classList.toggle("error", show);
+  }
 }
 
 export function exploreKeyword(keyword) {
@@ -214,6 +218,7 @@ async function openSearch(id) {
     render();
     return;
   }
+  notice("");
   $("ex-report").hidden = true;
   $("ex-loading").hidden = false;
   $("ex-crumb").textContent = "";
@@ -287,7 +292,7 @@ async function loadAiQuestions() {
   } catch (err) {
     notice(err.message);
   } finally {
-    button.disabled = false;
+    button.disabled = !can("RESEARCH_KEYWORDS_RUN");
     button.textContent = "AI-assistant questions";
   }
 }

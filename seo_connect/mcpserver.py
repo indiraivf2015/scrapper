@@ -1,4 +1,4 @@
-"""A small, read-only MCP (Model Context Protocol) server: Claude calls SEO Connect's tools over HTTP.
+"""A small MCP (Model Context Protocol) server: Claude calls SEO Connect's tools over HTTP.
 
 Streamable HTTP transport, stateless, JSON responses only: every POST /mcp carries one JSON-RPC message
 (or a batch) and gets its answer in the response body. There is no server-to-client stream, so GET /mcp is
@@ -30,12 +30,13 @@ class Tool:
     properties: dict[str, Any] = field(default_factory=dict)
     required: list[str] = field(default_factory=list)
     permission: frozenset[str] = frozenset()  # caller needs one of these; empty = any signed-in account
+    read_only: bool = True  # False for tools that save something (research runs, calendars, posts)
 
     def schema(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description,
                 "inputSchema": {"type": "object", "properties": self.properties, "required": self.required,
                                 "additionalProperties": False},
-                "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}}
+                "annotations": {"readOnlyHint": self.read_only, "destructiveHint": False, "openWorldHint": False}}
 
 
 class McpServer:

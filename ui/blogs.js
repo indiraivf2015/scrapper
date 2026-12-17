@@ -3,6 +3,7 @@
 
 import { $, describeError, download, el, slug } from "./common.js";
 import { can } from "./auth.js";
+import { confirmDialog } from "./dialog.js";
 
 const bs = { plan: null, items: [], state: [], ctrl: null, running: false, onChange: null };
 
@@ -14,10 +15,27 @@ export function setupBlogs(result, { auto = false } = {}) {
   if (!isBlog) return;
   bs.plan = result;
   bs.items = result.plan.items;
-  bs.state = bs.items.map(() => ({ status: "waiting", data: null, error: "" }));
+  // articles written earlier are saved with the campaign: shown as ready, never paid for twice
+  bs.state = bs.items.map((it) => (it.blog_article ? { status: "ready", data: it.blog_article, error: "" }
+    : { status: "waiting", data: null, error: "" }));
   bs.items.forEach((_, i) => renderBlog(i));
   progress();
-  if (auto && can("CAMPAIGNS_PLANNER_RUN")) void writeAll();
+  const todo = bs.state.filter((s) => s.status !== "ready").length;
+  if (auto && todo && can("CAMPAIGNS_PLANNER_RUN")) {
+    void confirmDialog({ title: `Write all ${todo} blog articles now?`,
+      message: "Each article is a paid Claude API request (about 1–3 minutes each, two at a time). You can also write them one by one from each slot, or later with “Write all blogs”.",
+      confirmText: "Write them" }).then((ok) => { if (ok) void writeAll(); });
+  }
+}
+
+/** Keep a written article with its slot in the saved campaign. */
+async function saveArticle(i, article) {
+  if (!bs.plan?.id) return;
+  try {
+    const res = await fetch(`/api/campaigns/${encodeURIComponent(bs.plan.id)}/items/${i}/article`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ article }) });
+    if (res.ok) bs.items[i].blog_article = article;
+  } catch { /* the article stays on screen; it just isn't kept */ }
 }
 
 export function initBlogs() {
@@ -65,6 +83,7 @@ async function writeOne(i, refresh = false) {
     s.data = await requestBlog(bs.items[i], { month: bs.plan.month, territory: bs.plan.territory.label,
       tone: p.strategy.tone, language_plan: p.strategy.language_plan, regional_hook: p.strategy.regional_hook }, bs.ctrl?.signal, refresh);
     s.status = "ready";
+    void saveArticle(i, s.data);
   } catch (err) {
     if (err.name === "AbortError") { s.status = "waiting"; } else { s.status = "failed"; s.error = err.message; }
   }

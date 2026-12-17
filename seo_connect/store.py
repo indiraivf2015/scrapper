@@ -16,7 +16,9 @@ from typing import Any
 from .utils import utc_now_iso
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
-SUMMARY_FIELDS = ("keyword", "source", "country", "language", "region", "total_keywords", "counts", "project_id")
+SUMMARY_FIELDS = ("keyword", "source", "country", "language", "region", "total_keywords", "counts", "project_id",
+                  "origin")
+_ALL = 20000  # summaries kept in the index across every project
 
 
 def valid_id(search_id: str) -> bool:
@@ -24,14 +26,17 @@ def valid_id(search_id: str) -> bool:
 
 
 class SearchStore:
-    def __init__(self, root: Path | None = None, *, keep: int = 300, table: Any = None) -> None:
+    def __init__(self, root: Path | None = None, *, keep: int = 300, table: Any = None,
+                 default_project: str | None = None) -> None:
+        """keep = searches kept per project: one brand's searches never push out another's."""
         self.root = None if table is not None else root
         self.table = table  # seo_connect.db.Table: searches live in PostgreSQL (summary in the meta column)
         self.keep = keep
+        self.default_project = default_project
         self._memory: dict[str, dict[str, Any]] = {}
         self._index: list[dict[str, Any]] = []
         if table is not None:
-            self._index = [meta for _, meta in table.list_meta(keep) if meta]
+            self._index = [meta for _, meta in table.list_meta(_ALL) if meta]
         elif root:
             root.mkdir(parents=True, exist_ok=True)
             try:
@@ -45,9 +50,12 @@ class SearchStore:
         result = {**result, "id": search_id, "created_at": created}
         summary = {"id": search_id, "created_at": created, **{k: result.get(k) for k in SUMMARY_FIELDS}}
         self._index.insert(0, summary)
-        for old in self._index[self.keep:]:
-            self._remove(old["id"])
-        self._index = self._index[: self.keep]
+        project = lambda s: s.get("project_id") or self.default_project  # noqa: E731
+        same = [s for s in self._index if project(s) == project(summary)]
+        drop = {s["id"] for s in same[self.keep:]}
+        for old_id in drop:
+            self._remove(old_id)
+        self._index = [s for s in self._index if s["id"] not in drop][:_ALL]
         if self.table is not None:
             self.table.put(search_id, result, summary)
         elif self.root:
