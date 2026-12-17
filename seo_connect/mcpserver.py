@@ -41,11 +41,22 @@ class Tool:
 
 class McpServer:
     def __init__(self, name: str, version: str, instructions: str, tools: list[Tool],
-                 allowed: Callable[[Any, frozenset[str]], bool]) -> None:
-        self.info = {"name": name, "version": version}
+                 allowed: Callable[[Any, frozenset[str]], bool], *, title: str | None = None,
+                 icons: Callable[[], list[dict[str, Any]]] | None = None, website: Callable[[], str] | None = None) -> None:
+        self.info = {"name": name, "version": version, **({"title": title} if title else {})}
+        self.icons = icons  # serverInfo.icons (MCP 2025-11-25): the logo clients show for this connector
+        self.website = website
         self.instructions = instructions
         self.tools = {t.name: t for t in tools}
         self.allowed = allowed  # (caller, permission tags) -> may the caller use the tool
+
+    def server_info(self) -> dict[str, Any]:
+        info = dict(self.info)
+        if self.icons and (icons := self.icons()):
+            info["icons"] = icons
+        if self.website and (url := self.website()):
+            info["websiteUrl"] = url
+        return info
 
     def visible(self, caller: Any) -> list[Tool]:
         return [t for t in self.tools.values() if not t.permission or self.allowed(caller, t.permission)]
@@ -65,7 +76,7 @@ class McpServer:
             asked = params.get("protocolVersion")
             version = asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
             return _result(mid, {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
-                                 "serverInfo": self.info, "instructions": self.instructions})
+                                 "serverInfo": self.server_info(), "instructions": self.instructions})
         if method == "ping":
             return _result(mid, {})
         if method == "tools/list":

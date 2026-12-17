@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import asyncio
+import base64
 import contextlib
 import logging
 import os
@@ -2196,7 +2197,17 @@ def create_app(settings: Settings, *, transport: httpx.AsyncBaseTransport | None
         "language": {"type": "string"}, "image_prompt": {"type": "string"}, "notes": {"type": "string"},
         "content_class": {"type": "string", "enum": ["A", "B", "C"]},
         "placeholders": {"type": "array", "items": {"type": "string"}}}}
-    mcp_server = McpServer("seo-connect", "1.0", MCP_INSTRUCTIONS, allowed=lambda user, tags: bool(tags & perms_of(user)), tools=[
+    # the connector's logo: the small mark inline (shows even when Claude can't reach this host), the large one by URL
+    small_logo = "data:image/png;base64," + base64.b64encode((UI_DIR / "brand" / "favicon.png").read_bytes()).decode()
+
+    def mcp_icons() -> list[dict]:
+        icons = [{"src": small_logo, "mimeType": "image/png", "sizes": ["64x64"]}]
+        if (base := MCP_BASE.get()).startswith("https://"):
+            icons.append({"src": f"{base}/static/brand/icon-512.png", "mimeType": "image/png", "sizes": ["512x512"]})
+        return icons
+
+    mcp_server = McpServer("seo-connect", "1.0", MCP_INSTRUCTIONS, allowed=lambda user, tags: bool(tags & perms_of(user)),
+                           title="SEO Connect", icons=mcp_icons, website=lambda: MCP_BASE.get() or "", tools=[
         Tool("list_projects", "The projects (brands / institutions) this account can open, and the default one.", t_projects),
         Tool("list_blog_plans", "Saved blog plans of a project, newest first: month, place, topic count and funnel split.",
              lister(lambda p: blog_plans.list(p["id"], projects.default_id)), PROJECT_ARG, permission=perm("CAMPAIGNS_BLOGS_VIEW")),

@@ -66,6 +66,9 @@ def test_handshake_tools_and_reading_saved_data(app):
 
     init = claude.post("/mcp", json=INIT, headers={"Authorization": f"Bearer {token}"}).json()["result"]
     assert init["protocolVersion"] == "2025-06-18" and init["capabilities"]["tools"] is not None
+    info = init["serverInfo"]
+    assert info["title"] == "SEO Connect" and info["icons"][0]["src"].startswith("data:image/png;base64,")
+    assert info["icons"][0]["sizes"] == ["64x64"] and len(info["icons"]) == 1  # http test host: no URL icon
     assert claude.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"},
                        headers={"Authorization": f"Bearer {token}"}).status_code == 202
 
